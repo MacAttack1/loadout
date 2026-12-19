@@ -31,6 +31,12 @@ modules:
     config-opts:
       - --disable-nls
       - --without-libssh2
+      # aria2 1.37 doesn't build against nettle 4 (newer GNOME runtimes); use OpenSSL for TLS and hashes
+      - --with-openssl
+      - --without-gnutls
+      - --without-libnettle
+      - --without-libgmp
+      - --without-libgcrypt
       - --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt
     cleanup:
       - /share/doc
