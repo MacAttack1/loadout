@@ -81,7 +81,7 @@ Linux needs `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindic
 Install the bundle from the release (works on Steam Deck desktop mode, Bazzite, Fedora Atomic, etc.):
 
 ```sh
-flatpak install --user ./Loadout.flatpak     # needs the GNOME 47 runtime from Flathub
+flatpak install --user ./Loadout.flatpak     # pulls the GNOME runtime from Flathub if needed
 flatpak run com.loadout.launcher
 ```
 

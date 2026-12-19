@@ -3,7 +3,7 @@
 #   flatpak build-bundle ~/.local/share/flatpak/repo Loadout.flatpak com.loadout.launcher
 id: com.loadout.launcher
 runtime: org.gnome.Platform
-runtime-version: '47'
+runtime-version: '49'  # CI replaces this with the newest GNOME runtime on Flathub
 sdk: org.gnome.Sdk
 command: loadout
 finish-args:
