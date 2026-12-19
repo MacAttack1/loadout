@@ -25,9 +25,13 @@ export interface ProviderInfo {
 export interface Account { username: string; premium: boolean; expires?: string | null; detail?: string | null }
 
 export interface Source {
-  id: string; name: string; url: string; enabled: boolean; kind: "Auto" | "Json" | "Html";
+  id: string; name: string; url: string; enabled: boolean; kind: "Auto" | "Json" | "Html" | "Sitemap";
   auth: "None" | "Basic" | "Bearer" | "Header"; auth_user: string; auth_header: string; scrape_depth: number; refresh_minutes: number;
+  sitemap_url: string; sitemap_filter: string; page_filter: string; concurrency: number;
 }
+export interface IndexStats { pages: number; fetched: number; reused: number; failed: number; entries: number }
+export interface SourceReport { source: string; mode: string; count: number; stats?: IndexStats | null }
+export interface IndexProgress { source: string; phase: string; done: number; total: number }
 export interface Emulator { platform: string; name: string; exe: string; args: string }
 export interface Settings {
   general: { download_dir: string; install_dir: string; rom_dir: string; concurrent_downloads: number; folder_exclusion: boolean; folder_exclusion_cleanup: boolean };
@@ -61,7 +65,8 @@ export const api = {
   debridRemoveKey: (provider: Provider) => invoke<void>("debrid_remove_key", { provider }),
   debridAccount: (provider: Provider) => invoke<Account>("debrid_account", { provider }),
   getCatalog: () => invoke<CatalogEntry[]>("get_catalog"),
-  refreshCatalog: () => invoke<{ entries: CatalogEntry[]; errors: string[] }>("refresh_catalog"),
+  refreshCatalog: (full = false) => invoke<{ entries: CatalogEntry[]; errors: string[]; reports: SourceReport[] }>("refresh_catalog", { full }),
+  search: (query: string, platform: string, limit = 600) => invoke<string[]>("search_catalog", { query, platform, limit }),
   testSource: (source: Source) => invoke<number>("test_source", { source }),
   cachedImage: (url: string, sourceId?: string) => invoke<string>("cached_image", { url, sourceId }),
   cacheInfo: () => invoke<{ used: number; log_dir: string }>("cache_info"),

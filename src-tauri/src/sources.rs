@@ -95,29 +95,92 @@ pub fn same_origin(src: &Source, url: &str) -> bool {
     }
 }
 
-pub async fn fetch(client: &reqwest::Client, src: &Source) -> Result<Vec<CatalogEntry>> {
-    let base = Url::parse(src.url.trim()).context("Source URL is not a valid URL")?;
-    let resp = apply_auth(src, client.get(base.clone())).send().await?;
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED || resp.status() == reqwest::StatusCode::FORBIDDEN {
-        bail!("{} refused access ({}). Check the source's login settings.", base, resp.status());
-    }
-    let resp = resp.error_for_status()?;
-    let final_url = resp.url().clone();
-    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
-    let body = resp.text().await?;
+/// How a source was read, for the UI.
+#[derive(Clone, Serialize, Debug, Default)]
+pub struct FetchInfo {
+    pub mode: String,
+    pub stats: Option<crate::sitemap::Stats>,
+}
 
-    let looks_json = ctype.contains("json") || body.trim_start().starts_with('{') || body.trim_start().starts_with('[');
-    let mut entries = match src.kind {
-        SourceKind::Json => parse_json(&body, &final_url)?,
-        SourceKind::Html => scrape(client, src, &final_url, body).await?,
-        SourceKind::Auto if looks_json => parse_json(&body, &final_url)?,
-        SourceKind::Auto => {
-            // A page may advertise its JSON catalog, e.g. <link rel="loadout-catalog" href="catalog.json">
-            // or simply host one next to it.
-            if let Some(cat) = discover_catalog(client, src, &final_url, &body).await {
-                cat
-            } else {
+pub type ProgressFn = std::sync::Arc<dyn Fn(crate::sitemap::Progress) + Send + Sync>;
+
+/// Simple fetch (tests / "Test" button): incremental sitemap cache in the temp dir.
+pub async fn fetch(client: &reqwest::Client, src: &Source) -> Result<Vec<CatalogEntry>> {
+    let dir = std::env::temp_dir().join("loadout-test-cache");
+    Ok(fetch_source(client, src, &dir, false, std::sync::Arc::new(|_| {})).await?.0)
+}
+
+pub async fn fetch_source(client: &reqwest::Client, src: &Source, cache_dir: &std::path::Path, full: bool, progress: ProgressFn) -> Result<(Vec<CatalogEntry>, FetchInfo)> {
+    let base = Url::parse(src.url.trim()).context("Source URL is not a valid URL")?;
+    let mut info = FetchInfo::default();
+
+    let mut entries = if src.kind == SourceKind::Sitemap {
+        let roots = crate::sitemap::discover(client, src).await;
+        if roots.is_empty() {
+            bail!("No sitemap found for {base}. Set the sitemap URL in the source settings (usually /sitemap_index.xml or /sitemap.xml).");
+        }
+        let (e, stats) = crate::sitemap::index(client, src, roots, cache_dir, full, progress).await?;
+        info = FetchInfo { mode: "sitemap".into(), stats: Some(stats) };
+        e
+    } else {
+        let resp = apply_auth(src, client.get(base.clone())).send().await?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED || resp.status() == reqwest::StatusCode::FORBIDDEN {
+            bail!("{} refused access ({}). Check the source's login settings.", base, resp.status());
+        }
+        let resp = resp.error_for_status()?;
+        let final_url = resp.url().clone();
+        let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+        let body = resp.text().await?;
+        let looks_json = ctype.contains("json") || body.trim_start().starts_with('{') || body.trim_start().starts_with('[');
+        let looks_sitemap = body.trim_start().starts_with("<?xml") && (body.contains("<urlset") || body.contains("<sitemapindex"));
+        match src.kind {
+            SourceKind::Json => {
+                info.mode = "catalog.json".into();
+                parse_json(&body, &final_url)?
+            }
+            SourceKind::Html => {
+                info.mode = "scrape".into();
                 scrape(client, src, &final_url, body).await?
+            }
+            _ if looks_json => {
+                info.mode = "catalog.json".into();
+                parse_json(&body, &final_url)?
+            }
+            _ if looks_sitemap => {
+                let (e, stats) = crate::sitemap::index(client, src, vec![final_url.clone()], cache_dir, full, progress).await?;
+                info = FetchInfo { mode: "sitemap".into(), stats: Some(stats) };
+                e
+            }
+            _ => {
+                // Auto: catalog.json > sitemap > scraping the page/folder listing.
+                if let Some(cat) = discover_catalog(client, src, &final_url, &body).await {
+                    info.mode = "catalog.json".into();
+                    cat
+                } else {
+                    let roots = crate::sitemap::discover(client, src).await;
+                    let via_sitemap = if roots.is_empty() {
+                        None
+                    } else {
+                        match crate::sitemap::index(client, src, roots, cache_dir, full, progress).await {
+                            Ok((e, stats)) if !e.is_empty() => Some((e, stats)),
+                            Ok(_) => None,
+                            Err(err) => {
+                                tracing::warn!("sitemap indexing failed for {}, scraping instead: {err:#}", src.url);
+                                None
+                            }
+                        }
+                    };
+                    match via_sitemap {
+                        Some((e, stats)) => {
+                            info = FetchInfo { mode: "sitemap".into(), stats: Some(stats) };
+                            e
+                        }
+                        None => {
+                            info.mode = "scrape".into();
+                            scrape(client, src, &final_url, body).await?
+                        }
+                    }
+                }
             }
         }
     };
@@ -129,7 +192,7 @@ pub async fn fetch(client: &reqwest::Client, src: &Source) -> Result<Vec<Catalog
         e.id = format!("{}:{}", &src.id[..8.min(src.id.len())], e.id);
     }
     entries.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-    Ok(entries)
+    Ok((entries, info))
 }
 
 async fn discover_catalog(client: &reqwest::Client, src: &Source, page: &Url, body: &str) -> Option<Vec<CatalogEntry>> {
@@ -333,7 +396,7 @@ pub fn normalize_platform(p: &str) -> String {
     m.to_string()
 }
 
-fn file_name(url: &str) -> String {
+pub(crate) fn file_name(url: &str) -> String {
     let raw = url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/');
     let last = raw.rsplit('/').next().unwrap_or(raw);
     percent_encoding::percent_decode_str(last).decode_utf8_lossy().to_string()
@@ -347,7 +410,7 @@ fn dir_name(url: &Url) -> String {
     segs.last().cloned().unwrap_or_default()
 }
 
-fn stem(name: &str) -> String {
+pub(crate) fn stem(name: &str) -> String {
     let mut n = name.to_string();
     // strip multi-part suffixes like .part01.rar / .7z.001 / .r00
     let re = regex::Regex::new(r"(?i)(\.part\d+)?\.(zip|7z|rar|tar|gz|tgz|xz|bz2|zst|exe|msi|iso|chd|\d{3}|r\d{2})$").unwrap();
@@ -383,6 +446,69 @@ pub fn slug(s: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+pub(crate) enum Link {
+    Magnet(String),
+    /// External file host (mega, 1fichier, ...): debrid can unlock it.
+    Hoster(Url),
+    Torrent(Url),
+    Image(Url),
+    /// A downloadable game/ROM/archive/installer on the source's own site.
+    File(Url),
+    /// Directory listing entry (ends in /).
+    Folder(Url),
+    /// Another HTML page on the site.
+    Page(Url),
+    Ignore,
+}
+
+/// Sort one `<a href>` found on `page`. Links outside `root`'s folder are ignored
+/// except hoster links.
+pub(crate) fn classify_link(href: &str, page: &Url, root: &Url) -> Link {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') || href.starts_with("javascript:") || href.starts_with("mailto:") || href.starts_with('?') {
+        return Link::Ignore;
+    }
+    if href.starts_with("magnet:") {
+        return Link::Magnet(href.to_string());
+    }
+    let Ok(link) = page.join(href) else { return Link::Ignore };
+    if link.origin() != root.origin() {
+        return if is_hoster(&link) { Link::Hoster(link) } else { Link::Ignore };
+    }
+    let name = file_name(link.as_str());
+    let e = ext(&name);
+    if e == "torrent" {
+        return Link::Torrent(link);
+    }
+    if IMAGE_EXT.contains(&e.as_str()) {
+        return Link::Image(link);
+    }
+    if ARCHIVE_EXT.contains(&e.as_str())
+        || INSTALLER_EXT.contains(&e.as_str())
+        || DISC_EXT.contains(&e.as_str())
+        || platform_from_ext(&name).is_some()
+        || multipart_re().is_match(&name)
+    {
+        return Link::File(link);
+    }
+    // never walk up out of the source root
+    if !link.path().starts_with(root.path().trim_end_matches(|c| c != '/')) {
+        return Link::Ignore;
+    }
+    if link.path().ends_with('/') {
+        return Link::Folder(link);
+    }
+    if e.is_empty() || e == "html" || e == "htm" || e == "php" {
+        return Link::Page(link);
+    }
+    Link::Ignore
+}
+
+fn multipart_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"(?i)\.(\d{3}|r\d{2})$").unwrap())
 }
 
 #[derive(Default)]
@@ -432,50 +558,31 @@ async fn scrape(client: &reqwest::Client, src: &Source, start: &Url, first_body:
         entry.description = doc.select(&meta_sel).next().and_then(|m| m.value().attr("content").map(String::from));
 
         for a in doc.select(&a_sel) {
-            let href = a.value().attr("href").unwrap_or("").trim();
-            if href.is_empty() || href.starts_with('#') || href.starts_with("javascript:") || href.starts_with("mailto:") || href.starts_with('?') {
-                continue;
-            }
-            if href.starts_with("magnet:") {
-                entry.magnets.push(href.to_string());
-                continue;
-            }
-            let Ok(link) = page.join(href) else { continue };
-            if link.origin() != start.origin() {
-                // External hoster links (mega, gofile, ...) are kept: debrid can unlock them.
-                if is_hoster(&link) {
-                    entry.files.push(RemoteFile { name: file_name(link.as_str()), url: link.to_string(), ..Default::default() });
+            let href = a.value().attr("href").unwrap_or("");
+            match classify_link(href, &page, start) {
+                Link::Magnet(m) => entry.magnets.push(m),
+                Link::Hoster(u) => entry.files.push(RemoteFile { name: file_name(u.as_str()), url: u.to_string(), ..Default::default() }),
+                Link::Torrent(u) => entry.torrents.push(u.to_string()),
+                Link::Image(u) => entry.images.push(u.to_string()),
+                Link::File(u) => {
+                    let size = a
+                        .parent()
+                        .and_then(|p| p.next_sibling())
+                        .and_then(|n| n.value().as_text().map(|t| t.to_string()))
+                        .and_then(|t| t.split_whitespace().last().and_then(parse_size));
+                    entry.files.push(RemoteFile { name: file_name(u.as_str()), url: u.to_string(), size, sha256: None });
                 }
-                continue;
-            }
-            // never walk up out of the source root
-            if !link.path().starts_with(start.path().trim_end_matches(|c| c != '/')) {
-                continue;
-            }
-            let name = file_name(link.as_str());
-            let e = ext(&name);
-            if link.path().ends_with('/') {
-                if depth < src.scrape_depth && name != ".." {
-                    queue.push_back((link, depth + 1, None));
+                Link::Folder(u) => {
+                    if depth < src.scrape_depth && file_name(u.as_str()) != ".." {
+                        queue.push_back((u, depth + 1, None));
+                    }
                 }
-            } else if e == "torrent" {
-                entry.torrents.push(link.to_string());
-            } else if IMAGE_EXT.contains(&e.as_str()) {
-                entry.images.push(link.to_string());
-            } else if ARCHIVE_EXT.contains(&e.as_str())
-                || INSTALLER_EXT.contains(&e.as_str())
-                || DISC_EXT.contains(&e.as_str())
-                || platform_from_ext(&name).is_some()
-                || regex::Regex::new(r"(?i)\.(\d{3}|r\d{2})$").unwrap().is_match(&name)
-            {
-                let size = a
-                    .parent()
-                    .and_then(|p| p.next_sibling())
-                    .and_then(|n| n.value().as_text().map(|t| t.to_string()))
-                    .and_then(|t| t.split_whitespace().last().and_then(parse_size));
-                entry.files.push(RemoteFile { name, url: link.to_string(), size, sha256: None });
-            } else if depth < src.scrape_depth && (e.is_empty() || e == "html" || e == "htm" || e == "php") {
-                queue.push_back((link, depth + 1, None));
+                Link::Page(u) => {
+                    if depth < src.scrape_depth {
+                        queue.push_back((u, depth + 1, None));
+                    }
+                }
+                Link::Ignore => {}
             }
         }
         folders.insert(key, (page, entry));
@@ -566,7 +673,7 @@ async fn scrape(client: &reqwest::Client, src: &Source, start: &Url, first_body:
     Ok(out)
 }
 
-fn is_hoster(u: &Url) -> bool {
+pub(crate) fn is_hoster(u: &Url) -> bool {
     const HOSTS: &[&str] = &[
         "mega.nz", "1fichier.com", "gofile.io", "mediafire.com", "pixeldrain.com", "rapidgator.net", "uptobox.com",
         "ddownload.com", "katfile.com", "nitroflare.com", "turbobit.net", "drive.google.com", "buzzheavier.com",

@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, CatalogEntry, Job, LibraryItem, Settings, imageSrc, fmtBytes, fmtEta, platformName } from "./api";
+import { api, CatalogEntry, IndexProgress, Job, LibraryItem, Settings, imageSrc, fmtBytes, fmtEta, platformName } from "./api";
 import { h, clear, toast, errText, modal, confirmBox } from "./ui";
 import { renderSettings } from "./settings";
 
@@ -17,6 +17,9 @@ export const store = {
   search: "",
   platform: "all",
   refreshing: false,
+  progress: null as IndexProgress | null,
+  /** Ranked ids from the backend search index for the current query (null = no query). */
+  ranked: null as string[] | null,
 };
 
 const app = document.getElementById("app")!;
@@ -87,17 +90,39 @@ function coverEl(url: string | null | undefined, sourceId: string | undefined, t
 }
 
 function filteredCatalog() {
-  const q = store.search.trim().toLowerCase();
   const s = store.settings!;
-  return store.catalog.filter(
-    (e) =>
-      (!s.display.hide_nsfw || !e.nsfw) &&
-      (store.platform === "all" || e.platform === store.platform) &&
-      (!q || e.title.toLowerCase().includes(q) || e.tags.some((t) => t.toLowerCase().includes(q))),
-  );
+  const visible = (e: CatalogEntry) => (!s.display.hide_nsfw || !e.nsfw) && (store.platform === "all" || e.platform === store.platform);
+  if (store.search.trim() && store.ranked) {
+    const byId = new Map(store.catalog.map((e) => [e.id, e]));
+    return store.ranked.map((id) => byId.get(id)).filter((e): e is CatalogEntry => !!e && visible(e));
+  }
+  return store.catalog.filter(visible);
 }
 
-async function refreshCatalog(quiet = false) {
+let searchTimer: number | undefined;
+let searchSeq = 0;
+/** Debounced (150 ms) ranked fuzzy search in the backend index. */
+function runSearch(onDone: () => void) {
+  clearTimeout(searchTimer);
+  if (!store.search.trim()) {
+    store.ranked = null;
+    onDone();
+    return;
+  }
+  searchTimer = window.setTimeout(async () => {
+    const seq = ++searchSeq;
+    try {
+      const ids = await api.search(store.search, store.platform);
+      if (seq !== searchSeq) return; // a newer keystroke won
+      store.ranked = ids;
+    } catch {
+      store.ranked = null;
+    }
+    onDone();
+  }, 150);
+}
+
+async function refreshCatalog(quiet = false, full = false) {
   if (store.refreshing) return;
   if (!store.settings!.sources.some((s) => s.enabled && s.url.trim())) {
     if (!quiet) toast("Add your site's URL in Settings > Sources first", "info", 5000);
@@ -106,16 +131,31 @@ async function refreshCatalog(quiet = false) {
   store.refreshing = true;
   if (store.view === "browse") render();
   try {
-    const r = await api.refreshCatalog();
+    const r = await api.refreshCatalog(full);
     store.catalog = r.entries;
+    if (store.search.trim()) store.ranked = await api.search(store.search, store.platform);
     for (const e of r.errors) toast(e, "err", 8000);
-    if (!quiet && !r.errors.length) toast(`Found ${r.entries.length} titles`, "ok");
+    if (!quiet && !r.errors.length) {
+      const lines = r.reports.map((x) => {
+        const st = x.stats;
+        const how = x.mode === "sitemap" && st ? `sitemap: ${st.pages} pages, ${st.fetched} fetched, ${st.reused} unchanged${st.failed ? `, ${st.failed} failed` : ""}` : x.mode;
+        return `${x.source}: ${x.count} titles (${how})`;
+      });
+      toast(lines.join("\n") || `Found ${r.entries.length} titles`, "ok", 6000);
+    }
   } catch (e) {
     toast(errText(e), "err", 8000);
   } finally {
     store.refreshing = false;
+    store.progress = null;
     if (store.view === "browse") render();
   }
+}
+
+function progressText() {
+  const p = store.progress;
+  if (!p || p.phase === "done") return "Refreshing…";
+  return p.total ? `${p.phase} ${p.done}/${p.total}` : `${p.phase}…`;
 }
 
 function jobFor(entryId: string) {
@@ -157,16 +197,17 @@ function renderBrowse(main: HTMLElement) {
       value: store.search,
       oninput: (ev: Event) => {
         store.search = (ev.target as HTMLInputElement).value;
-        fill();
+        runSearch(fill);
       },
     }),
     h(
       "select",
-      { onchange: (ev: Event) => { store.platform = (ev.target as HTMLSelectElement).value; fill(); } },
+      { onchange: (ev: Event) => { store.platform = (ev.target as HTMLSelectElement).value; runSearch(fill); } },
       h("option", { value: "all" }, "All platforms"),
       platforms.map((p) => h("option", { value: p, selected: store.platform === p }, platformName(p))),
     ),
-    h("button", { class: "btn", disabled: store.refreshing, onclick: () => refreshCatalog() }, store.refreshing ? "Refreshing…" : "↻ Refresh"),
+    h("button", { class: "btn", id: "refresh-btn", disabled: store.refreshing, onclick: () => refreshCatalog() }, store.refreshing ? progressText() : "↻ Refresh"),
+    h("button", { class: "btn ghost", disabled: store.refreshing, title: "Re-read every page instead of only new or changed ones", onclick: () => refreshCatalog(false, true) }, "Rebuild index"),
   );
   main.append(header);
 
@@ -430,6 +471,11 @@ async function boot() {
   render();
   await listen<Job>("job-update", (e) => onJobUpdate(e.payload));
   await listen("library-changed", () => loadLibrary());
+  await listen<IndexProgress>("index-progress", (e) => {
+    store.progress = e.payload;
+    const b = document.getElementById("refresh-btn");
+    if (b && store.refreshing) b.textContent = progressText();
+  });
   refreshCatalog(true);
   // periodic refresh per the shortest source interval
   const mins = Math.min(...store.settings.sources.filter((s) => s.enabled && s.refresh_minutes > 0).map((s) => s.refresh_minutes), Infinity);

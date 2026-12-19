@@ -159,9 +159,13 @@ function sourceCard(s: Settings, src: Source, rerender: () => void) {
       h("label", { class: "switch" }, h("input", { type: "checkbox", checked: src.enabled, onchange: (e: Event) => { src.enabled = (e.target as HTMLInputElement).checked; scheduleSave(); } }), h("span", { class: "slider" })),
       h("button", { class: "icon-btn", title: "Remove source", onclick: () => { s.sources = s.sources.filter((x) => x.id !== src.id); scheduleSave(); rerender(); } }, "🗑"),
     ),
-    text(src, "url", "URL to scrape", "Your site's catalog.json, a page that links your files, or a folder listing (nginx/Apache/Caddy). Works over the internet from any device.", "https://games.example.com/library/"),
-    select(src, "kind", "Read as", [["Auto", "Auto (catalog.json, else scrape)"], ["Json", "JSON catalog"], ["Html", "Scrape page / folder listing"]]),
-    num(src, "scrape_depth", "Scrape depth", { help: "How many sub-folders/pages to follow", min: 0, max: 8 }),
+    text(src, "url", "URL to scrape", "Your site's home page, sitemap, catalog.json, or a folder listing (nginx/Apache/Caddy). Works over the internet from any device.", "https://games.example.com/library/"),
+    select(src, "kind", "Read as", [["Auto", "Auto (catalog.json, else sitemap, else scrape)"], ["Sitemap", "Sitemap (index every page)"], ["Json", "JSON catalog"], ["Html", "Scrape page / folder listing"]]),
+    text(src, "sitemap_url", "Sitemap URL", "Leave empty to find it automatically (robots.txt, /sitemap_index.xml, /sitemap.xml)", "https://games.example.com/sitemap_index.xml"),
+    text(src, "sitemap_filter", "Only these sitemaps", "Comma-separated parts of sitemap file names to follow, e.g. post-sitemap. Empty = all.", "post-sitemap"),
+    text(src, "page_filter", "Only these pages", "Comma-separated parts of page URLs to index, e.g. /games/. Empty = all.", "/games/"),
+    num(src, "concurrency", "Pages at a time", { help: "How many pages are read at once while indexing", min: 1, max: 32 }),
+    num(src, "scrape_depth", "Scrape depth", { help: "Folder/page scraping only: how many levels to follow", min: 0, max: 8 }),
     num(src, "refresh_minutes", "Auto-refresh every", { unit: "min", help: "0 = only when you press Refresh" }),
     select(src, "auth", "Login", [["None", "None"], ["Basic", "Username + password (HTTP Basic)"], ["Bearer", "Bearer token"], ["Header", "Custom header (API key)"]], "Credentials are only sent to this site, never to debrid or other hosts.", drawAuth),
     authFields,
@@ -306,7 +310,7 @@ export function renderSettings(main: HTMLElement) {
         h("button", {
           class: "btn primary",
           onclick: () => {
-            s.sources.push({ id: crypto.randomUUID(), name: `Source ${s.sources.length + 1}`, url: "", enabled: true, kind: "Auto", auth: "None", auth_user: "", auth_header: "X-Api-Key", scrape_depth: 3, refresh_minutes: 60 });
+            s.sources.push({ id: crypto.randomUUID(), name: `Source ${s.sources.length + 1}`, url: "", enabled: true, kind: "Auto", auth: "None", auth_user: "", auth_header: "X-Api-Key", scrape_depth: 3, refresh_minutes: 60, sitemap_url: "", sitemap_filter: "", page_filter: "", concurrency: 6 });
             scheduleSave();
             rerender();
           },

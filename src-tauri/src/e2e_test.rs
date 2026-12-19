@@ -158,3 +158,75 @@ async fn e2e_resume_after_interrupt() {
     }
     assert_eq!(a.len(), 7_002_760);
 }
+
+/// WordPress-style site: robots.txt -> sitemap index -> post/page sitemaps -> game pages.
+/// Run with LOADOUT_E2E_SITEMAP=http://127.0.0.1:8766/ (site files in /tmp/site2).
+#[tokio::test]
+async fn e2e_sitemap_incremental() {
+    let Ok(url) = std::env::var("LOADOUT_E2E_SITEMAP") else { return };
+    let tmp = std::env::temp_dir().join(format!("loadout-sm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    secrets::init(&tmp);
+    let cache = tmp.join("cache");
+    let mut src = Source { url, auth: SourceAuth::Basic, auth_user: "me".into(), concurrency: 4, ..Default::default() };
+    secrets::set(&secrets::keys::source(&src.id), "secret").unwrap();
+    let http = net::build_client(&Settings::default()).unwrap();
+    let noop: sources::ProgressFn = Arc::new(|p| eprintln!("  progress: {} {}/{}", p.phase, p.done, p.total));
+    let post = "/tmp/site2/post-sitemap.xml";
+    let page = "/tmp/site2/games/space-shooter/index.html";
+    let orig_post = std::fs::read_to_string(post).unwrap();
+    let orig_page = std::fs::read_to_string(page).unwrap();
+
+    // 1) Auto mode discovers the sitemap via robots.txt; the About page has no downloads and is skipped.
+    let (e, info) = sources::fetch_source(&http, &src, &cache, false, noop.clone()).await.unwrap();
+    let st = info.stats.clone().unwrap();
+    eprintln!("run1 mode={} stats={st:?}", info.mode);
+    for x in &e {
+        eprintln!("  {} [{}] v={:?} size={:?} cover={:?} files={:?}", x.title, x.platform, x.version, x.size, x.cover, x.files.iter().map(|f| &f.url).collect::<Vec<_>>());
+    }
+    assert_eq!(info.mode, "sitemap");
+    assert_eq!((st.pages, st.fetched, st.entries), (3, 3, 2));
+    let ss = e.iter().find(|x| x.title == "Space Shooter").unwrap();
+    assert_eq!(ss.version.as_deref(), Some("1.0"));
+    assert_eq!(ss.tags, vec!["Shooter"]);
+    let cg = e.iter().find(|x| x.title == "Cool Game (USA)").unwrap();
+    assert_eq!(cg.platform, "snes");
+    assert!(cg.cover.as_deref().unwrap().ends_with("/img/cool.png"), "sitemap image used as cover");
+
+    // 2) Nothing changed: nothing re-downloaded.
+    let (_, info) = sources::fetch_source(&http, &src, &cache, false, noop.clone()).await.unwrap();
+    let st = info.stats.unwrap();
+    eprintln!("run2 stats={st:?}");
+    assert_eq!((st.fetched, st.reused), (0, 3));
+
+    // 3) One page updated (new lastmod): only that page is fetched again.
+    std::fs::write(post, orig_post.replacen("2026-12-01T10:00:00+00:00", "2026-12-18T10:00:00+00:00", 1)).unwrap();
+    std::fs::write(page, orig_page.replace("v1.0", "v1.1")).unwrap();
+    let (e, info) = sources::fetch_source(&http, &src, &cache, false, noop.clone()).await.unwrap();
+    let st = info.stats.unwrap();
+    eprintln!("run3 stats={st:?}");
+    assert_eq!(st.fetched, 1);
+    assert_eq!(e.iter().find(|x| x.title == "Space Shooter").unwrap().version.as_deref(), Some("1.1"));
+
+    // 4) Page removed from the sitemap: entry disappears.
+    std::fs::write(post, orig_post.split("<url><loc>http://127.0.0.1:8766/games/cool-game/").next().unwrap().to_string() + "</urlset>").unwrap();
+    let (e, _) = sources::fetch_source(&http, &src, &cache, false, noop.clone()).await.unwrap();
+    assert_eq!(e.len(), 1);
+
+    // 5) Sitemap filter: only post-sitemap*.xml is followed.
+    std::fs::write(post, &orig_post).unwrap();
+    src.kind = SourceKind::Sitemap;
+    src.sitemap_filter = "post-sitemap".into();
+    let (e, info) = sources::fetch_source(&http, &src, &cache, true, noop.clone()).await.unwrap();
+    let st = info.stats.unwrap();
+    eprintln!("run5 (filtered, full) stats={st:?}");
+    assert_eq!((st.pages, st.fetched, e.len()), (2, 2, 2));
+
+    // 6) Search index over the result.
+    let idx = crate::search::SearchIndex::build(&e);
+    let hits = idx.query("spcae shoter", None, 5);
+    assert_eq!(e.iter().find(|x| x.id == hits[0]).unwrap().title, "Space Shooter");
+
+    std::fs::write(page, &orig_page).unwrap();
+    let _ = secrets::remove(&secrets::keys::source(&src.id));
+}

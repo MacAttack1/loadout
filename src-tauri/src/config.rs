@@ -298,6 +298,8 @@ pub enum SourceKind {
     Auto,
     Json,
     Html,
+    /// Index every page listed in the site's sitemap(s).
+    Sitemap,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -315,6 +317,14 @@ pub struct Source {
     pub scrape_depth: u32,
     /// Refresh interval in minutes (0 = manual).
     pub refresh_minutes: u32,
+    /// Sitemap or sitemap index URL. Empty = find it (robots.txt, /sitemap_index.xml, /sitemap.xml).
+    pub sitemap_url: String,
+    /// Only follow child sitemaps whose URL contains one of these (comma-separated), e.g. "post-sitemap".
+    pub sitemap_filter: String,
+    /// Only index pages whose URL contains one of these (comma-separated), e.g. "/games/".
+    pub page_filter: String,
+    /// Pages fetched at the same time while indexing.
+    pub concurrency: u32,
 }
 impl Default for Source {
     fn default() -> Self {
@@ -329,6 +339,10 @@ impl Default for Source {
             auth_header: "X-Api-Key".into(),
             scrape_depth: 3,
             refresh_minutes: 60,
+            sitemap_url: String::new(),
+            sitemap_filter: String::new(),
+            page_filter: String::new(),
+            concurrency: 6,
         }
     }
 }

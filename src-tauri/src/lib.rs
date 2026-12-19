@@ -7,7 +7,9 @@ mod install;
 mod jobs;
 mod library;
 mod net;
+mod search;
 mod secrets;
+mod sitemap;
 mod sources;
 mod steam;
 #[cfg(test)]
@@ -38,6 +40,7 @@ pub struct AppState {
     pub library: Arc<Library>,
     pub jobs: Arc<Jobs>,
     pub catalog: RwLock<Vec<CatalogEntry>>,
+    pub search: RwLock<search::SearchIndex>,
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub log_dir: PathBuf,
@@ -151,6 +154,14 @@ fn catalog_cache_path() -> PathBuf {
     state().cache_dir.join("catalog.json")
 }
 
+fn set_catalog(entries: Vec<CatalogEntry>) {
+    let st = state();
+    let idx = search::SearchIndex::build(&entries);
+    idx.save(&st.cache_dir);
+    *st.search.write() = idx;
+    *st.catalog.write() = entries;
+}
+
 #[tauri::command]
 fn get_catalog() -> Vec<CatalogEntry> {
     let st = state();
@@ -159,26 +170,59 @@ fn get_catalog() -> Vec<CatalogEntry> {
         return cur;
     }
     let cached: Vec<CatalogEntry> = std::fs::read(catalog_cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    *st.catalog.write() = cached.clone();
+    set_catalog(cached.clone());
     cached
+}
+
+#[derive(Serialize)]
+struct SourceReport {
+    source: String,
+    mode: String,
+    count: usize,
+    stats: Option<sitemap::Stats>,
 }
 
 #[derive(Serialize)]
 struct RefreshResult {
     entries: Vec<CatalogEntry>,
     errors: Vec<String>,
+    reports: Vec<SourceReport>,
 }
 
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Re-index every enabled source. `full` ignores the incremental sitemap cache.
 #[tauri::command]
-async fn refresh_catalog() -> CmdResult<RefreshResult> {
+async fn refresh_catalog(app: AppHandle, full: Option<bool>) -> CmdResult<RefreshResult> {
+    use std::sync::atomic::Ordering;
+    if REFRESHING.swap(true, Ordering::SeqCst) {
+        return Err("A refresh is already running".into());
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _reset = Reset;
+
     let s = state().settings.get();
     let http = net::build_client(&s).map_err(ea)?;
     let mut entries = vec![];
     let mut errors = vec![];
+    let mut reports = vec![];
     let previous = get_catalog();
+    let cache_dir = state().cache_dir.join("sitemaps");
     for src in s.sources.iter().filter(|x| x.enabled && !x.url.trim().is_empty()) {
-        match sources::fetch(&http, src).await {
-            Ok(mut v) => entries.append(&mut v),
+        let app2 = app.clone();
+        let progress: sources::ProgressFn = Arc::new(move |p| {
+            let _ = app2.emit("index-progress", &p);
+        });
+        match sources::fetch_source(&http, src, &cache_dir, full.unwrap_or(false), progress).await {
+            Ok((mut v, info)) => {
+                reports.push(SourceReport { source: src.name.clone(), mode: info.mode, count: v.len(), stats: info.stats });
+                entries.append(&mut v)
+            }
             Err(err) => {
                 errors.push(format!("{}: {err:#}", src.name));
                 // keep the last good copy of that source
@@ -186,9 +230,17 @@ async fn refresh_catalog() -> CmdResult<RefreshResult> {
             }
         }
     }
-    *state().catalog.write() = entries.clone();
+    let _ = app.emit("index-progress", &sitemap::Progress { source: String::new(), phase: "done".into(), done: 0, total: 0 });
     let _ = std::fs::write(catalog_cache_path(), serde_json::to_vec(&entries).unwrap_or_default());
-    Ok(RefreshResult { entries, errors })
+    set_catalog(entries.clone());
+    let _ = app.emit("search-index-ready", state().search.read().len());
+    Ok(RefreshResult { entries, errors, reports })
+}
+
+/// Ranked fuzzy search over the index. Returns catalog ids, best first.
+#[tauri::command]
+fn search_catalog(query: String, platform: Option<String>, limit: Option<usize>) -> Vec<String> {
+    state().search.read().query(&query, platform.as_deref(), limit.unwrap_or(600))
 }
 
 #[tauri::command]
@@ -513,6 +565,7 @@ pub fn run() {
                 library,
                 jobs,
                 catalog: RwLock::new(vec![]),
+                search: RwLock::new(search::SearchIndex::default()),
                 data_dir,
                 cache_dir,
                 log_dir,
@@ -563,6 +616,7 @@ pub fn run() {
             debrid_account,
             get_catalog,
             refresh_catalog,
+            search_catalog,
             test_source,
             cached_image,
             cache_info,
