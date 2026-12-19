@@ -57,7 +57,7 @@ URLs may be relative to the catalog. `install.kind`: `auto` (default), `archive`
 
 ## Building
 
-Push a tag like `v0.1.0` to GitHub and the included workflow (`.github/workflows/build.yml`) builds:
+Every push to `main` runs the included workflow, which publishes a release named after the version in `src-tauri/tauri.conf.json` and (`.github/workflows/build.yml`) builds:
 
 - Windows: NSIS installer (`Loadout_x.y.z_x64-setup.exe`), MSI, and a portable `loadout.exe`, with aria2c bundled
 - Linux: AppImage, .deb and .rpm (aria2 is a package dependency)

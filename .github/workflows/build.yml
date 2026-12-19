@@ -2,6 +2,7 @@ name: Build
 
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -50,8 +51,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-          releaseName: ${{ github.ref_type == 'tag' && format('Loadout {0}', github.ref_name) || '' }}
+          # Creates/updates the release v<version from tauri.conf.json> (the tag is made by GitHub).
+          tagName: v__VERSION__
+          releaseName: Loadout v__VERSION__
+          releaseBody: Windows installer (.exe / .msi) and Linux AppImage / .deb / .rpm are attached below.
           releaseDraft: false
 
       - uses: actions/upload-artifact@v4
