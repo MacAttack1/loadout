@@ -58,6 +58,77 @@ pub fn safe_dir_name(s: &str) -> String {
     if t.is_empty() { "Game".into() } else { t }
 }
 
+// ------------------------------------------------------------------ payload check
+
+/// What a downloaded file actually is, from its first bytes.
+fn sniff(head: &[u8]) -> &'static str {
+    let mut h = head;
+    if h.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        h = &h[3..];
+    }
+    let lower: String = String::from_utf8_lossy(&h[..h.len().min(512)]).trim_start().chars().take(200).collect::<String>().to_lowercase();
+    if lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.starts_with("<head") || lower.starts_with("<!--") || lower.starts_with("<meta") || lower.starts_with("<script") {
+        return "html";
+    }
+    if h.starts_with(b"Rar!\x1a\x07") {
+        "rar"
+    } else if h.starts_with(&[b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C]) {
+        "7z"
+    } else if h.starts_with(b"PK") {
+        "zip"
+    } else if h.starts_with(&[0x1f, 0x8b]) {
+        "gz"
+    } else if h.starts_with(b"MZ") {
+        "exe"
+    } else if h.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+        "msi"
+    } else if lower.starts_with('{') || lower.starts_with('[') {
+        "json"
+    } else {
+        "other"
+    }
+}
+
+/// Fails (and deletes the file) when a download is a web page instead of the
+/// file, or an archive's first bytes don't match its extension.
+pub fn check_payload(path: &Path, url: &str) -> Result<()> {
+    let mut head = vec![0u8; 4096];
+    let n = fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    head.truncate(n);
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let lname = name.to_lowercase();
+    let e = ext(path);
+    let kind = sniff(&head);
+    let expects_binary = !matches!(e.as_str(), "html" | "htm" | "txt" | "json" | "xml" | "nfo" | "md" | "cue" | "m3u" | "gdi");
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| "the site".into());
+
+    if kind == "html" && expects_binary {
+        let _ = fs::remove_file(path);
+        bail!(
+            "{name} is a web page, not the file: {host} showed a download page instead of sending the file itself. \
+             Pick a debrid service under \"Download via\" on the game page (or Retry via one in Downloads) so it can unlock the link."
+        );
+    }
+    // Extension says archive but bytes disagree -> truncated or wrong file. Later RAR/7z volumes
+    // (.part02.rar, .7z.002, .r00) have no header of their own, so only first volumes are checked.
+    let mismatch = match e.as_str() {
+        "rar" if is_first_volume(path) => kind != "rar",
+        "7z" => kind != "7z",
+        "zip" => kind != "zip",
+        "001" if lname.contains(".7z.") => kind != "7z",
+        _ => false,
+    };
+    if mismatch && !head.is_empty() {
+        let _ = fs::remove_file(path);
+        bail!("{name} from {host} isn't a valid {} archive (it looks like {kind}); it may be incomplete or the wrong file. It was deleted so Retry downloads it again.", e.to_uppercase());
+    }
+    if head.is_empty() {
+        let _ = fs::remove_file(path);
+        bail!("{name} from {host} downloaded as an empty file. It was deleted so Retry downloads it again.");
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ extraction
 
 pub fn extract(archive: &Path, dest: &Path, low_memory: bool) -> Result<()> {
@@ -515,6 +586,30 @@ fn move_tree(from: &Path, to: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payload_check() {
+        let d = std::env::temp_dir().join(format!("loadout-payload-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let page = d.join("game.part01.rar");
+        fs::write(&page, b"\n  <!DOCTYPE html><html><body>Click to download</body></html>").unwrap();
+        let err = check_payload(&page, "https://hoster.example/file/abc").unwrap_err().to_string();
+        assert!(err.contains("web page") && err.contains("hoster.example"), "{err}");
+        assert!(!page.exists(), "bad file is deleted");
+        let good = d.join("game.part01.rar");
+        fs::write(&good, b"Rar!\x1a\x07\x01\x00rest").unwrap();
+        check_payload(&good, "https://x/").unwrap();
+        let p2 = d.join("game.part02.rar");
+        fs::write(&p2, b"\x00\x01 continuation bytes").unwrap();
+        check_payload(&p2, "https://x/").unwrap();
+        let z = d.join("rom.zip");
+        fs::write(&z, b"garbage").unwrap();
+        assert!(check_payload(&z, "https://x/").is_err());
+        let cue = d.join("game.cue");
+        fs::write(&cue, b"FILE \"game.bin\" BINARY").unwrap();
+        check_payload(&cue, "https://x/").unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn volumes() {

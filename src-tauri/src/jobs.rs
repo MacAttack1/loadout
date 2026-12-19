@@ -52,6 +52,16 @@ impl JobState {
     }
 }
 
+/// How a job gets its files: settings-driven, straight from the link, or through one chosen debrid service.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq, Default)]
+#[serde(tag = "kind", content = "provider", rename_all = "lowercase")]
+pub enum Route {
+    #[default]
+    Auto,
+    Direct,
+    Debrid(crate::debrid::Provider),
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Job {
     pub id: String,
@@ -70,6 +80,8 @@ pub struct Job {
     pub created: String,
     /// Install after download even if auto-install is off (set by "Install now").
     pub install_requested: bool,
+    #[serde(default)]
+    pub route: Route,
 }
 
 pub struct Jobs {
@@ -143,13 +155,14 @@ impl Jobs {
         }
     }
 
-    pub fn enqueue(self: &Arc<Self>, ctx: Arc<Ctx>, entry: CatalogEntry, install_now: bool) -> Job {
+    pub fn enqueue(self: &Arc<Self>, ctx: Arc<Ctx>, entry: CatalogEntry, install_now: bool, route: Route) -> Job {
         // One job per catalog entry: re-queue an existing failed/paused one instead of duplicating.
         if let Some(existing) = self.jobs.read().iter().find(|j| j.entry.id == entry.id && j.state != JobState::Done && j.state != JobState::Cancelled).cloned() {
             if existing.state.active() {
                 return existing;
             }
-            self.resume(ctx, &existing.id);
+            self.update(&existing.id, |j| j.install_requested |= install_now);
+            self.resume(ctx, &existing.id, Some(route));
             return self.get(&existing.id).unwrap();
         }
         let job = Job {
@@ -168,6 +181,7 @@ impl Jobs {
             files: vec![],
             created: chrono::Utc::now().to_rfc3339(),
             install_requested: install_now,
+            route,
         };
         self.jobs.write().push(job.clone());
         self.save();
@@ -224,12 +238,22 @@ impl Jobs {
         }
     }
 
-    pub fn resume(self: &Arc<Self>, ctx: Arc<Ctx>, id: &str) {
+    /// Start a paused/failed job again, optionally through a different route.
+    pub fn resume(self: &Arc<Self>, ctx: Arc<Ctx>, id: &str, route: Option<Route>) {
         let Some(j) = self.get(id) else { return };
         if j.state.active() {
             return;
         }
+        let route_changed = route.map(|r| r != j.route).unwrap_or(false);
         self.update(id, |j| {
+            if let Some(r) = route {
+                j.route = r;
+            }
+            if route_changed {
+                // New route = new links; don't reuse files fetched the old way.
+                j.files.clear();
+                j.via.clear();
+            }
             j.state = JobState::Queued;
             j.error = None;
             j.message = "Waiting for a free slot".into();
@@ -266,7 +290,7 @@ impl Jobs {
         if let Some(j) = self.get(id) {
             if j.state == JobState::Downloaded || j.state == JobState::Failed {
                 self.update(id, |j| j.state = JobState::Paused);
-                self.resume(ctx, id);
+                self.resume(ctx, id, None);
             }
         }
     }
@@ -306,7 +330,21 @@ async fn run(ctx: &Ctx, id: &str, cancel: &CancellationToken) -> Result<()> {
     // Skip straight to install if the download already completed earlier.
     let mut files = job.files.clone();
     // `files` is only recorded once every file finished downloading.
-    let already_downloaded = !files.is_empty() && files.iter().all(|f| f.exists());
+    let mut already_downloaded = !files.is_empty() && files.iter().all(|f| f.exists());
+    if already_downloaded {
+        let mut bad = None;
+        for f in &files {
+            if let Err(e) = install::check_payload(f, &f.to_string_lossy()) {
+                bad = Some(e);
+            }
+        }
+        if let Some(e) = bad {
+            jobs.update(id, |j| j.files.clear());
+            already_downloaded = false;
+            files.clear();
+            tracing::warn!("discarded bad earlier download: {e:#}");
+        }
+    }
 
     if !already_downloaded {
         jobs.update(id, |j| {
@@ -489,13 +527,21 @@ async fn resolve(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<Plan> {
-    let chain = debrid_chain(s, http);
+    let route = ctx.jobs.get(id).map(|j| j.route).unwrap_or_default();
+    let forced = matches!(route, Route::Debrid(_));
+    let chain = match route {
+        Route::Auto => debrid_chain(s, http),
+        Route::Direct => vec![],
+        Route::Debrid(p) => vec![Debrid::new(p, http.clone()).with_context(|| format!("No API key is saved for {}. Add it in Settings > Debrid.", p.info().name))?],
+    };
 
     if !entry.files.is_empty() {
         let mut out = vec![];
         for f in &entry.files {
             let own = src.map(|x| sources::same_origin(x, &f.url)).unwrap_or(false);
-            let use_debrid = !chain.is_empty() && ((!own && debrid_wanted_for_hoster(s)) || s.debrid.use_for == DebridUse::Always && !own);
+            // Automatic: your own site is fetched directly. A debrid service picked by hand is tried
+            // for every file (falling back to direct for your own site, which it may not be able to reach).
+            let use_debrid = !chain.is_empty() && (forced || (!own && debrid_wanted_for_hoster(s)));
             if use_debrid {
                 let mut last_err = None;
                 let mut got = None;
@@ -515,6 +561,10 @@ async fn resolve(
                             out.push((l, false, f.sha256.clone()));
                         }
                         continue;
+                    }
+                    None if forced && !own => {
+                        let e = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+                        bail!("{} could not unlock {}: {e}", chain[0].provider.info().name, f.name);
                     }
                     None if !own => {
                         tracing::warn!("debrid unlock failed for {}: {:?}; trying direct", f.url, last_err);
@@ -544,7 +594,7 @@ async fn resolve(
         bail!("This entry has no files, magnet or torrent to download");
     }
 
-    if debrid_wanted_for_torrent(s) && !chain.is_empty() {
+    if (forced || debrid_wanted_for_torrent(s)) && !chain.is_empty() {
         let hash = magnet.as_deref().and_then(sources::magnet_hash).or_else(|| bytes.as_deref().and_then(remote::torrent_info_hash));
         let mut errors = vec![];
         for d in &chain {
@@ -586,7 +636,7 @@ async fn resolve(
                 Err(e) => errors.push(format!("{name}: {e:#}")),
             }
         }
-        if s.engines.torrent == TorrentEngine::DebridOnly {
+        if s.engines.torrent == TorrentEngine::DebridOnly || forced {
             bail!("No debrid service could resolve this torrent:\n{}", errors.join("\n"));
         }
         tracing::warn!("debrid failed, falling back to torrent engine: {}", errors.join("; "));
@@ -688,6 +738,7 @@ async fn download_direct(
                         }
                     }
                 }
+                install::check_payload(&dest, &link.url)?;
                 done_before.fetch_add(progress.total.load(Ordering::Relaxed).max(progress.downloaded.load(Ordering::Relaxed)), Ordering::Relaxed);
             }
             HttpEngine::Aria2 => {
@@ -719,6 +770,7 @@ async fn download_direct(
                         });
                     })
                     .await?;
+                install::check_payload(&dest, &link.url)?;
                 done_before.fetch_add(st.total, Ordering::Relaxed);
             }
         }

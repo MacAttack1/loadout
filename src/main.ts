@@ -2,7 +2,7 @@ import { listen } from "@tauri-apps/api/event";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, CatalogEntry, IndexProgress, Job, LibraryItem, Settings, imageSrc, fmtBytes, fmtEta, platformName } from "./api";
+import { api, CatalogEntry, IndexProgress, Job, LibraryItem, ProviderInfo, Route, Settings, imageSrc, fmtBytes, fmtEta, platformName } from "./api";
 import { h, clear, toast, errText, modal, confirmBox } from "./ui";
 import { renderSettings } from "./settings";
 
@@ -20,7 +20,49 @@ export const store = {
   progress: null as IndexProgress | null,
   /** Ranked ids from the backend search index for the current query (null = no query). */
   ranked: null as string[] | null,
+  providers: [] as ProviderInfo[],
+  /** Last "Download via" choice, reused as the default. */
+  lastRoute: { kind: "auto" } as Route,
 };
+
+// ------------------------------------------------------------------ download route picker
+
+const routeKey = (r: Route) => (r.kind === "debrid" ? `debrid:${r.provider}` : r.kind);
+function parseRoute(v: string): Route {
+  if (v.startsWith("debrid:")) return { kind: "debrid", provider: v.slice(7) as ProviderInfo["id"] };
+  return v === "direct" ? { kind: "direct" } : { kind: "auto" };
+}
+export function routeLabel(r: Route) {
+  if (r.kind === "auto") return "Automatic";
+  if (r.kind === "direct") return "Direct";
+  return store.providers.find((p) => p.id === r.provider)?.name ?? r.provider;
+}
+
+/** <select> of Automatic / Direct / each debrid service. Services without a key are shown but disabled. */
+function routePicker(initial: Route, onChange?: (r: Route) => void) {
+  const sel = h(
+    "select",
+    { class: "route-select", onchange: () => onChange?.(parseRoute(sel.value)) },
+    h("option", { value: "auto" }, "Automatic (your settings)"),
+    h("option", { value: "direct" }, "Direct (no debrid)"),
+    h(
+      "optgroup",
+      { label: "Debrid" },
+      store.providers.map((p) => h("option", { value: `debrid:${p.id}`, disabled: !p.has_key }, p.has_key ? p.name : `${p.name} (no key, add in Settings)`)),
+    ),
+  );
+  const want = routeKey(initial);
+  sel.value = [...sel.options].some((o) => o.value === want && !o.disabled) ? want : "auto";
+  return { el: sel, get: () => parseRoute(sel.value) };
+}
+
+async function loadProviders() {
+  try {
+    store.providers = await api.providers();
+  } catch {
+    store.providers = [];
+  }
+}
 
 const app = document.getElementById("app")!;
 
@@ -60,6 +102,7 @@ function nav() {
 }
 
 export function go(v: View) {
+  if (store.view === "settings" && v !== "settings") loadProviders().then(() => render());
   store.view = v;
   render();
 }
@@ -254,6 +297,8 @@ function detail(e: CatalogEntry) {
   const files = e.files.length
     ? h("ul", { class: "file-list" }, e.files.map((f) => h("li", null, h("span", null, f.name), h("span", { class: "muted" }, fmtBytes(f.size)))))
     : h("p", { class: "muted" }, e.magnet ? "Magnet link" : "Torrent file");
+  const picker = routePicker(store.lastRoute);
+  const anyKey = store.providers.some((p) => p.has_key);
   const body = h(
     "div",
     { class: "detail" },
@@ -265,13 +310,27 @@ function detail(e: CatalogEntry) {
       s.display.show_descriptions && e.description ? h("p", null, e.description) : null,
       h("h4", null, "Files"),
       files,
+      h(
+        "div",
+        { class: "route-row" },
+        h("label", null, "Download via", picker.el),
+        h("div", { class: "muted small" }, anyKey ? "Pick a debrid service to unlock file-host links or torrents through it." : "Add a debrid API key in Settings > Debrid to unlock file-host links."),
+      ),
       h("p", { class: "muted" }, e.platform === "pc" ? `Installs to ${s.general.install_dir}` : `Goes to ${s.general.rom_dir}/${e.platform}`),
     ),
   );
   const installed = store.library.find((l) => l.id === e.id);
+  const go_ = async (installNow: boolean) => {
+    const route = picker.get();
+    store.lastRoute = route;
+    const j = await api.enqueue(e, installNow, route);
+    store.jobs.set(j.id, j);
+    toast(`Queued ${e.title}${route.kind === "auto" ? "" : ` via ${routeLabel(route)}`}`, "ok");
+    render();
+  };
   modal(e.title, body, [
-    { label: "Download only", onClick: async () => { const j = await api.enqueue(e, false); store.jobs.set(j.id, j); toast("Queued", "ok"); render(); } },
-    installed ? { label: "Play", kind: "primary", onClick: () => play(installed.id) } : { label: "Install", kind: "primary", onClick: () => install(e) },
+    { label: "Download only", onClick: () => go_(false) },
+    installed ? { label: "Play", kind: "primary", onClick: () => play(installed.id) } : { label: "Install", kind: "primary", onClick: () => go_(true) },
   ]);
 }
 
@@ -281,16 +340,19 @@ function addLinkDialog() {
   const link = h("textarea", { rows: 3, placeholder: "https://your-site/game.7z, a hoster link (debrid unlocks it), a magnet:… or a .torrent URL" });
   const title = h("input", { placeholder: "Title (optional)" });
   const platform = h("select", null, Object.entries({ pc: "PC game", snes: "SNES", nes: "NES", n64: "N64", gb: "Game Boy", gbc: "GBC", gba: "GBA", nds: "DS", genesis: "Genesis", psx: "PlayStation", psp: "PSP", gamecube: "GameCube" }).map(([k, v]) => h("option", { value: k }, v)));
+  const picker = routePicker(store.lastRoute);
   modal(
     "Add link or magnet",
-    h("div", { class: "form" }, h("label", null, "Link", link), h("label", null, "Title", title), h("label", null, "Type", platform)),
+    h("div", { class: "form" }, h("label", null, "Link", link), h("label", null, "Title", title), h("label", null, "Type", platform), h("label", null, "Download via", picker.el)),
     [
       { label: "Cancel", onClick: () => {} },
       {
         label: "Download & install",
         kind: "primary",
         onClick: async () => {
-          const j = await api.enqueueLink(link.value, title.value, platform.value);
+          const route = picker.get();
+          store.lastRoute = route;
+          const j = await api.enqueueLink(link.value, title.value, platform.value, route);
           store.jobs.set(j.id, j);
           toast(`Queued ${j.entry.title}`, "ok");
           go("downloads");
@@ -308,7 +370,17 @@ function jobRow(j: Job) {
   const active = ["Queued", "Resolving", "Downloading", "Verifying", "Installing", "Importing"].includes(j.state);
   const actions = h("div", { class: "row-actions" });
   if (active && j.state !== "Installing" && j.state !== "Importing") actions.append(h("button", { class: "btn small", onclick: () => api.pause(j.id) }, "Pause"));
-  if (j.state === "Paused" || j.state === "Failed") actions.append(h("button", { class: "btn small primary", onclick: () => api.resume(j.id) }, j.state === "Failed" ? "Retry" : "Resume"));
+  if (j.state === "Paused" || j.state === "Failed") {
+    // A "web page instead of the file" failure needs debrid: preselect the first service with a key.
+    const pageError = /web page/i.test(j.error ?? "");
+    const firstKey = store.providers.find((p) => p.has_key);
+    const start: Route = pageError && j.route.kind !== "debrid" && firstKey ? { kind: "debrid", provider: firstKey.id } : j.route;
+    const picker = routePicker(start);
+    actions.append(
+      h("span", { class: "retry-via" }, h("span", { class: "muted small" }, "via"), picker.el),
+      h("button", { class: "btn small primary", onclick: () => api.resume(j.id, picker.get()) }, j.state === "Failed" ? "Retry" : "Resume"),
+    );
+  }
   if (j.state === "Downloaded") actions.append(h("button", { class: "btn small primary", onclick: () => api.installJob(j.id) }, "Install"));
   if (j.state === "Done") {
     const lib = store.library.find((l) => l.id === j.entry.id);
@@ -329,7 +401,7 @@ function jobRow(j: Job) {
     j.speed ? `${fmtBytes(j.speed)}/s` : "",
     j.eta_secs ? `ETA ${fmtEta(j.eta_secs)}` : "",
     j.peers != null && j.state === "Downloading" ? `${j.peers} peers` : "",
-    j.via ? `via ${j.via}` : "",
+    j.via ? `via ${j.via}` : j.route.kind !== "auto" ? `via ${routeLabel(j.route)}` : "",
   ].filter(Boolean).join(" · ");
   return h(
     "div",
@@ -465,7 +537,7 @@ async function boot() {
   applyDisplay(store.settings);
   const splash = document.getElementById("splash")!;
   setTimeout(() => splash.classList.add("gone"), store.settings.display.hide_splashscreen ? 0 : 900);
-  await Promise.all([loadJobs(), loadLibrary().catch(() => {})]);
+  await Promise.all([loadJobs(), loadLibrary().catch(() => {}), loadProviders()]);
   store.catalog = await api.getCatalog();
   store.view = store.catalog.length || store.settings.sources.length ? "browse" : "settings";
   render();

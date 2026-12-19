@@ -326,13 +326,13 @@ fn clear_cache() -> CmdResult<()> {
 // ------------------------------------------------------------------ jobs
 
 #[tauri::command]
-fn enqueue(entry: CatalogEntry, install_now: Option<bool>) -> Job {
-    state().jobs.enqueue(ctx(), entry, install_now.unwrap_or(false))
+fn enqueue(entry: CatalogEntry, install_now: Option<bool>, route: Option<jobs::Route>) -> Job {
+    state().jobs.enqueue(ctx(), entry, install_now.unwrap_or(false), route.unwrap_or_default())
 }
 
 /// Paste any link / magnet / .torrent URL and give it a title.
 #[tauri::command]
-fn enqueue_link(link: String, title: String, platform: Option<String>) -> CmdResult<Job> {
+fn enqueue_link(link: String, title: String, platform: Option<String>, route: Option<jobs::Route>) -> CmdResult<Job> {
     let link = link.trim().to_string();
     if link.is_empty() {
         return Err("Paste a link or magnet first".into());
@@ -350,7 +350,7 @@ fn enqueue_link(link: String, title: String, platform: Option<String>) -> CmdRes
     if platform != "pc" {
         entry.install.kind = sources::InstallKind::Rom;
     }
-    Ok(state().jobs.enqueue(ctx(), entry, false))
+    Ok(state().jobs.enqueue(ctx(), entry, false, route.unwrap_or_default()))
 }
 
 #[tauri::command]
@@ -362,8 +362,8 @@ fn pause_job(id: String) {
     state().jobs.pause(&id)
 }
 #[tauri::command]
-fn resume_job(id: String) {
-    state().jobs.resume(ctx(), &id)
+fn resume_job(id: String, route: Option<jobs::Route>) {
+    state().jobs.resume(ctx(), &id, route)
 }
 #[tauri::command]
 fn cancel_job(id: String, delete_files: bool) {

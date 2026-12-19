@@ -176,3 +176,9 @@ input[type="range"] { padding: 0; accent-color: var(--accent); }
 .toast.err { border-left-color: var(--danger); }
 .toast.out { opacity: 0; transform: translateY(8px); }
 pre { white-space: pre-wrap; text-align: left; }
+
+.route-row { margin: 14px 0 6px; display: flex; flex-direction: column; gap: 4px; }
+.route-row label { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 12.5px; }
+.route-select { max-width: 320px; }
+.retry-via { display: inline-flex; align-items: center; gap: 6px; }
+.retry-via select { width: 190px; padding-top: 4px; padding-bottom: 4px; font-size: 12.5px; }

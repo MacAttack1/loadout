@@ -9,10 +9,12 @@ export interface CatalogEntry {
   cover?: string | null; background?: string | null; description?: string | null; tags: string[]; nsfw: boolean;
   size?: number | null; files: RemoteFile[]; magnet?: string | null; torrent_url?: string | null; install: InstallSpec;
 }
+export type Route = { kind: "auto" } | { kind: "direct" } | { kind: "debrid"; provider: Provider };
 export type JobState = "Queued" | "Resolving" | "Downloading" | "Verifying" | "Downloaded" | "Installing" | "Importing" | "Done" | "Paused" | "Failed" | "Cancelled";
 export interface Job {
   id: string; entry: CatalogEntry; state: JobState; progress: number; downloaded: number; total: number; speed: number;
   eta_secs?: number | null; peers?: number | null; message: string; error?: string | null; via: string; files: string[]; created: string;
+  route: Route;
 }
 export interface LibraryItem {
   id: string; source_id: string; title: string; platform: string; version?: string | null; cover?: string | null;
@@ -71,11 +73,11 @@ export const api = {
   cachedImage: (url: string, sourceId?: string) => invoke<string>("cached_image", { url, sourceId }),
   cacheInfo: () => invoke<{ used: number; log_dir: string }>("cache_info"),
   clearCache: () => invoke<void>("clear_cache"),
-  enqueue: (entry: CatalogEntry, installNow = false) => invoke<Job>("enqueue", { entry, installNow }),
-  enqueueLink: (link: string, title: string, platform?: string) => invoke<Job>("enqueue_link", { link, title, platform }),
+  enqueue: (entry: CatalogEntry, installNow = false, route: Route = { kind: "auto" }) => invoke<Job>("enqueue", { entry, installNow, route }),
+  enqueueLink: (link: string, title: string, platform?: string, route: Route = { kind: "auto" }) => invoke<Job>("enqueue_link", { link, title, platform, route }),
   jobs: () => invoke<Job[]>("list_jobs"),
   pause: (id: string) => invoke<void>("pause_job", { id }),
-  resume: (id: string) => invoke<void>("resume_job", { id }),
+  resume: (id: string, route?: Route) => invoke<void>("resume_job", { id, route }),
   cancel: (id: string, deleteFiles: boolean) => invoke<void>("cancel_job", { id, deleteFiles }),
   installJob: (id: string) => invoke<void>("install_job", { id }),
   clearFinished: () => invoke<void>("clear_finished_jobs"),

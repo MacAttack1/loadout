@@ -96,6 +96,16 @@ async fn probe(client: &reqwest::Client, url: &str, opts: &HttpOptions) -> Resul
             let re = regex::Regex::new(r#"(?i)filename\*?=(?:UTF-8'')?"?([^";]+)"?"#).ok()?;
             re.captures(cd).map(|c| percent_encoding::percent_decode_str(&c[1]).decode_utf8_lossy().to_string())
         });
+    let is_html = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(|c| c.to_lowercase().starts_with("text/html")).unwrap_or(false);
+    let path_l = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
+    let wants_html = path_l.ends_with(".html") || path_l.ends_with(".htm") || path_l.ends_with('/');
+    if is_html && !wants_html && name.as_deref().map(|n| !n.to_lowercase().ends_with(".html")).unwrap_or(true) {
+        let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+        bail!(
+            "{host} answered with a web page instead of the file. This is usually a file host's download page. \
+             Pick a debrid service under \"Download via\" on the game page (or Retry via one in Downloads) so it can unlock the link."
+        );
+    }
     if status == StatusCode::PARTIAL_CONTENT {
         let total = r
             .headers()
