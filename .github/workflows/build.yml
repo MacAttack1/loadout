@@ -98,7 +98,8 @@ jobs:
 
       - name: Pick the newest GNOME runtime
         run: |
-          GNOME=$(flatpak remote-ls --user --runtime flathub --columns=ref | grep -E '^org\.gnome\.Platform/x86_64/[0-9]+$' | awk -F/ '{print $3}' | sort -n | tail -1)
+          GNOME=$(flatpak remote-ls --user --runtime flathub --columns=ref | grep -oE 'org\.gnome\.Platform/x86_64/[0-9]+' | awk -F/ '{print $3}' | sort -n | tail -1)
+          if [ -z "$GNOME" ]; then echo "Could not find a GNOME runtime on Flathub"; exit 1; fi
           echo "Using GNOME runtime $GNOME"
           sed -i "s/^runtime-version: .*/runtime-version: '$GNOME'/" flatpak/com.loadout.launcher.yml
 
