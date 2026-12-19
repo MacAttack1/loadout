@@ -1,0 +1,61 @@
+[package]
+name = "loadout"
+version = "0.1.0"
+description = "Loadout - self-hosted game & ROM launcher with debrid, torrent engines and Steam import"
+edition = "2021"
+license = "GPL-3.0"
+
+[lib]
+name = "loadout_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart", "cookies", "hickory-dns", "gzip", "brotli"] }
+hickory-resolver = "0.24"
+anyhow = "1"
+thiserror = "2"
+url = "2"
+scraper = "0.25"
+sha2 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma", "zstd", "time"] }
+sevenz-rust2 = "0.18"
+tar = "0.4"
+flate2 = "1"
+xz2 = "0.1"
+keyring = { version = "3", features = ["windows-native", "linux-native-sync-persistent", "apple-native"] }
+directories = "6"
+crc32fast = "1"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+walkdir = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+parking_lot = "0.12"
+regex = "1"
+base64 = "0.22"
+percent-encoding = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
