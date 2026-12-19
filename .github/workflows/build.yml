@@ -110,7 +110,11 @@ jobs:
           ls -la Loadout.flatpak
 
       - name: Attach to the release
-        uses: softprops/action-gh-release@v2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "v${{ steps.v.outputs.version }}" Loadout.flatpak --clobber --repo "${{ github.repository }}"
+
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: v${{ steps.v.outputs.version }}
-          files: Loadout.flatpak
+          name: loadout-flatpak
+          path: Loadout.flatpak
