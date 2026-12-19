@@ -211,18 +211,15 @@ fn extract_external(archive: &Path, dest: &Path, low_memory: bool) -> Result<()>
             candidates.push(PathBuf::from(&base).join("WinRAR").join("UnRAR.exe"));
         }
     }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for p in std::env::split_paths(&paths) {
-            for n in ["7z", "7zz", "7za", "unrar", "7z.exe", "UnRAR.exe"] {
-                candidates.push(p.join(n));
-            }
-        }
-    }
-    let tool = candidates.into_iter().find(|p| p.exists()).context(
-        "This archive type needs 7-Zip or UnRAR installed (https://www.7-zip.org). Install it and retry the install from the Downloads page.",
+    let found = candidates.into_iter().find(|p| p.exists()).or_else(|| {
+        // PATH lookup (inside a Flatpak this asks the host system)
+        ["7z", "7zz", "7za", "unrar"].iter().find_map(|n| crate::sandbox::host_which(n))
+    });
+    let tool = found.context(
+        "This archive type needs 7-Zip or UnRAR installed (https://www.7-zip.org; on Linux the p7zip or unrar package). Install it and retry the install from the Downloads page.",
     )?;
     let name = tool.file_name().unwrap().to_string_lossy().to_lowercase();
-    let mut cmd = Command::new(&tool);
+    let mut cmd = if cfg!(windows) { Command::new(&tool) } else { crate::sandbox::host(&tool) };
     if name.contains("unrar") {
         cmd.arg("x").arg("-o+").arg("-y").arg(archive).arg(format!("{}{}", dest.display(), std::path::MAIN_SEPARATOR));
     } else {
@@ -338,7 +335,7 @@ fn run_setup(setup: &Path, target: &Path, s: &Settings, extra: Option<&str>) -> 
     } else {
         let runner = split_args(&s.install.windows_runner);
         let (bin, rest) = runner.split_first().context("Set a Windows runner (e.g. wine) in Settings > Install to run Windows installers on Linux")?;
-        let mut c = Command::new(bin);
+        let mut c = crate::sandbox::host(bin);
         c.args(rest).arg(&prog).args(&args);
         c
     };

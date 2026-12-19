@@ -7,6 +7,7 @@ mod install;
 mod jobs;
 mod library;
 mod net;
+mod sandbox;
 mod search;
 mod secrets;
 mod sitemap;

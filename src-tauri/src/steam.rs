@@ -198,6 +198,10 @@ fn target_users(s: &Settings) -> Vec<String> {
 // ------------------------------------------------------------------ process control
 
 fn steam_process_running() -> bool {
+    // Inside a Flatpak the sandbox can't see host processes: ask the host.
+    if let Some(r) = crate::sandbox::host_process_running(&["steam"]) {
+        return r;
+    }
     let mut sys = sysinfo::System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     sys.processes().values().any(|p| {
@@ -206,12 +210,23 @@ fn steam_process_running() -> bool {
     })
 }
 
-fn steam_exe(root: &Path) -> PathBuf {
+/// Command that runs Steam with `arg`: steam.exe on Windows, the Flatpak Steam
+/// when that's the install we write to, otherwise `steam` on the host.
+fn steam_command(root: &Path, arg: &str) -> std::process::Command {
     if cfg!(windows) {
-        root.join("steam.exe")
-    } else {
-        PathBuf::from("steam")
+        let mut c = std::process::Command::new(root.join("steam.exe"));
+        c.arg(arg);
+        return c;
     }
+    let mut c = if root.to_string_lossy().contains("com.valvesoftware.Steam") {
+        let mut c = crate::sandbox::host("flatpak");
+        c.args(["run", "com.valvesoftware.Steam"]);
+        c
+    } else {
+        crate::sandbox::host("steam")
+    };
+    c.arg(arg);
+    c
 }
 
 /// Returns true if Steam was running (and has been closed).
@@ -219,7 +234,7 @@ async fn close_steam(root: &Path) -> Result<bool> {
     if !steam_process_running() {
         return Ok(false);
     }
-    let _ = std::process::Command::new(steam_exe(root)).arg("-shutdown").spawn();
+    let _ = steam_command(root, "-shutdown").spawn();
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         if !steam_process_running() {
@@ -231,7 +246,7 @@ async fn close_steam(root: &Path) -> Result<bool> {
 }
 
 fn start_steam(root: &Path) {
-    let _ = std::process::Command::new(steam_exe(root)).arg("-silent").spawn();
+    let _ = steam_command(root, "-silent").spawn();
 }
 
 // ------------------------------------------------------------------ shortcuts

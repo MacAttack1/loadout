@@ -67,3 +67,38 @@ jobs:
             src-tauri/target/release/bundle/deb/*.deb
             src-tauri/target/release/bundle/rpm/*.rpm
             src-tauri/target/release/loadout.exe
+
+  flatpak:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-47
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: loadout-Linux
+          path: artifacts
+
+      - name: Use the .deb from this build
+        run: cp "$(find artifacts -name '*.deb' | head -n1)" flatpak/loadout.deb
+
+      - name: Version
+        id: v
+        run: echo "version=$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"([0-9][^"]*)".*/\1/')" >> "$GITHUB_OUTPUT"
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: Loadout.flatpak
+          manifest-path: flatpak/com.loadout.launcher.yml
+          cache-key: flatpak-builder-${{ github.sha }}
+
+      - name: Attach to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          files: Loadout.flatpak

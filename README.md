@@ -64,7 +64,7 @@ URLs may be relative to the catalog. `install.kind`: `auto` (default), `archive`
 Every push to `main` runs the included workflow, which publishes a release named after the version in `src-tauri/tauri.conf.json` and (`.github/workflows/build.yml`) builds:
 
 - Windows: NSIS installer (`Loadout_x.y.z_x64-setup.exe`), MSI, and a portable `loadout.exe`, with aria2c bundled
-- Linux: AppImage, .deb and .rpm (aria2 is a package dependency)
+- Linux: AppImage, .deb and .rpm (aria2 is a package dependency), and **`Loadout.flatpak`** (aria2 bundled)
 
 Locally:
 
@@ -75,6 +75,17 @@ npm run tauri build   # installers in src-tauri/target/release/bundle/
 ```
 
 Linux needs `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev`.
+
+## Flatpak
+
+Install the bundle from the release (works on Steam Deck desktop mode, Bazzite, Fedora Atomic, etc.):
+
+```sh
+flatpak install --user ./Loadout.flatpak     # needs the GNOME 47 runtime from Flathub
+flatpak run com.loadout.launcher
+```
+
+Inside the sandbox Loadout starts host programs (Steam, wine/Proton, emulators, 7-Zip/UnRAR) with `flatpak-spawn --host`, and it can write to both native and Flatpak Steam. Your home folder is accessible, so games, ROMs and downloads go where they would otherwise. Building it yourself: `flatpak/com.loadout.launcher.yml` (copy a Loadout `.deb` next to it as `loadout.deb`).
 
 ## Tests
 

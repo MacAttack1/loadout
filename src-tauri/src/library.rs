@@ -128,9 +128,17 @@ fn expand_home(s: &str) -> String {
 
 pub fn launch(item: &LibraryItem, s: &Settings) -> Result<()> {
     let (prog, args, wd) = launch_command(item, s)?;
-    if !prog.exists() && prog.components().count() > 1 {
+    // Inside a Flatpak, host programs (/usr/bin/retroarch, wine, ...) aren't visible to the sandbox, so skip the check.
+    if !crate::sandbox::in_flatpak() && !prog.exists() && prog.components().count() > 1 {
         bail!("{} does not exist", prog.display());
     }
-    Command::new(&prog).args(&args).current_dir(&wd).spawn().with_context(|| format!("starting {}", prog.display()))?;
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new(&prog);
+        c.current_dir(&wd);
+        c
+    } else {
+        crate::sandbox::host_in(&prog, &wd)
+    };
+    cmd.args(&args).spawn().with_context(|| format!("starting {}", prog.display()))?;
     Ok(())
 }

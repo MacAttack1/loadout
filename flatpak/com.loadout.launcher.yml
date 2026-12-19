@@ -1,0 +1,63 @@
+# Flatpak for Loadout. Built in CI from the release .deb (see .github/workflows/build.yml):
+#   flatpak-builder --user --install --force-clean build-dir com.loadout.launcher.yml
+#   flatpak build-bundle ~/.local/share/flatpak/repo Loadout.flatpak com.loadout.launcher
+id: com.loadout.launcher
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: loadout
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --share=network
+  # Games, ROMs and downloads live in your home folder; Steam's shortcuts.vdf too.
+  - --filesystem=home
+  # Flatpak Steam keeps its data here (not covered by --filesystem=home).
+  - --filesystem=~/.var/app/com.valvesoftware.Steam:rw
+  - --filesystem=/run/media
+  - --filesystem=/media
+  # Start Steam, wine/Proton, emulators and 7-Zip/UnRAR on the host (flatpak-spawn --host).
+  - --talk-name=org.freedesktop.Flatpak
+  # API keys in the system keyring, notifications, tray icon.
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --env=WEBKIT_DISABLE_DMABUF_RENDERER=1
+modules:
+  # aria2 for torrents/magnets (Loadout looks for it on PATH, which includes /app/bin)
+  - name: aria2
+    config-opts:
+      - --disable-nls
+      - --without-libssh2
+      - --with-ca-bundle=/etc/ssl/certs/ca-certificates.crt
+    cleanup:
+      - /share/doc
+      - /share/man
+      - /share/locale
+    sources:
+      - type: archive
+        url: https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0.tar.xz
+        sha256: 60a420ad7085eb616cb6e2bdf0a7206d68ff3d37fb5a956dc44242eb2f79b66b
+
+  - name: loadout
+    buildsystem: simple
+    sources:
+      - type: file
+        path: loadout.deb
+      - type: file
+        path: com.loadout.launcher.metainfo.xml
+    build-commands:
+      - ar -x loadout.deb
+      - tar -xf data.tar.*
+      - install -Dm755 usr/bin/loadout /app/bin/loadout
+      - mkdir -p /app/lib && cp -r usr/lib/Loadout /app/lib/Loadout
+      - |
+        for d in usr/share/icons/hicolor/*/apps; do
+          size=$(basename "$(dirname "$d")" | sed 's/@2$//')
+          install -Dm644 "$d/loadout.png" "/app/share/icons/hicolor/$size/apps/com.loadout.launcher.png"
+        done
+      - install -Dm644 usr/share/applications/Loadout.desktop /app/share/applications/com.loadout.launcher.desktop
+      - sed -i -e 's/^Icon=.*/Icon=com.loadout.launcher/' -e 's/^Exec=.*/Exec=loadout/' /app/share/applications/com.loadout.launcher.desktop
+      - install -Dm644 com.loadout.launcher.metainfo.xml /app/share/metainfo/com.loadout.launcher.metainfo.xml

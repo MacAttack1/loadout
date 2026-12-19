@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.loadout.launcher</id>
+  <name>Loadout</name>
+  <summary>Launcher for your own self-hosted game and ROM library</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <launchable type="desktop-id">com.loadout.launcher.desktop</launchable>
+  <description>
+    <p>Point Loadout at your own site (catalog.json, sitemap or folder listing) to browse, download, install and play your library on any device. Installed games and ROMs are added to Steam automatically.</p>
+    <ul>
+      <li>One-click install: download, verify, extract or run setups, detect the game executable</li>
+      <li>ROMs launch through the emulator you choose per platform</li>
+      <li>Debrid services (TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link, Deepbrid) and torrent engines (aria2, qBittorrent, Transmission)</li>
+    </ul>
+  </description>
+  <url type="homepage">https://github.com/MacAttack1/loadout</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.4.0" date="2026-12-19"/>
+  </releases>
+</component>
