@@ -469,6 +469,10 @@ impl ConfigStore {
         if s.emulators.is_empty() {
             s.emulators = default_emulators();
         }
+        // Versions before 0.4.0 saved an empty update repository; point those installs at the real one.
+        if s.updates.repo.trim().is_empty() {
+            s.updates.repo = Updates::default().repo;
+        }
         let store = Self { path, inner: RwLock::new(s) };
         let _ = store.persist();
         store

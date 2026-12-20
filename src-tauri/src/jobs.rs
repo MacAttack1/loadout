@@ -566,11 +566,21 @@ async fn resolve(
                         let e = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
                         bail!("{} could not unlock {}: {e}", chain[0].provider.info().name, f.name);
                     }
+                    // File hosts only ever return a web page to a plain download, so a direct fallback is pointless.
+                    None if !own && url::Url::parse(&f.url).map(|u| sources::is_hoster(&u)).unwrap_or(false) => {
+                        let tried: Vec<&str> = chain.iter().map(|d| d.provider.info().name).collect();
+                        let e = last_err.map(|e| format!("{e:#}")).unwrap_or_default();
+                        bail!("{} couldn't unlock {} ({e}). Try a different service under \"Retry via\", or check that it supports this file host.", tried.join(", "), f.name);
+                    }
                     None if !own => {
                         tracing::warn!("debrid unlock failed for {}: {:?}; trying direct", f.url, last_err);
                     }
                     None => {}
                 }
+            }
+            if chain.is_empty() && !own && !matches!(route, Route::Direct) && url::Url::parse(&f.url).map(|u| sources::is_hoster(&u)).unwrap_or(false) {
+                let host = url::Url::parse(&f.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+                bail!("{} is on {host}, a file host that needs a debrid service. Add a debrid API key in Settings > Debrid, then Retry.", f.name);
             }
             out.push((DirectLink { url: f.url.clone(), filename: f.name.clone(), size: f.size }, own, f.sha256.clone()));
         }

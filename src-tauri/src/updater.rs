@@ -300,3 +300,18 @@ mod tests {
         assert!(!version_gt("0.4.1", "0.4.1"));
     }
 }
+
+#[cfg(test)]
+mod net_tests {
+    /// LOADOUT_NET_TEST=1: the client must trust the system's certificate store (corporate/AV proxies).
+    #[tokio::test]
+    async fn reaches_github_with_system_roots() {
+        if std::env::var("LOADOUT_NET_TEST").is_err() {
+            return;
+        }
+        let http = crate::net::build_client(&crate::config::Settings::default()).unwrap();
+        let rel = super::latest(&http, "MacAttack1/loadout", super::InstallKind::AppImage).await.unwrap();
+        eprintln!("latest v{} asset={:?} digest={:?}", rel.version, rel.asset_name, rel.digest);
+        assert!(rel.digest.unwrap().starts_with("sha256:"));
+    }
+}

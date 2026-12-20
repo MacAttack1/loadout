@@ -1,6 +1,6 @@
 [package]
 name = "loadout"
-version = "0.5.1"
+version = "0.5.2"
 description = "Loadout - self-hosted game & ROM launcher with debrid, torrent engines and Steam import"
 edition = "2021"
 license = "GPL-3.0"
@@ -23,7 +23,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "multipart", "cookies", "hickory-dns", "gzip", "brotli"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots", "multipart", "cookies", "hickory-dns", "gzip", "brotli"] }
 hickory-resolver = "0.24"
 anyhow = "1"
 thiserror = "2"
