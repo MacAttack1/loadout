@@ -7,7 +7,28 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Create the release once, so the Windows and Linux builds don't race to create it.
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: echo "tag=v$(grep -m1 '"version"' src-tauri/tauri.conf.json | sed -E 's/.*"([0-9][^"]*)".*/\1/')" >> "$GITHUB_OUTPUT"
+      - name: Create release if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.v.outputs.tag }}"
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+              --title "Loadout $TAG" --notes "Windows installer (.exe / .msi), Linux AppImage / .deb / .rpm and Loadout.flatpak are attached below."
+
   build:
+    needs: release
     strategy:
       fail-fast: false
       matrix:
