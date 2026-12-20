@@ -155,10 +155,11 @@ pub fn check_payload(path: &Path, url: &str) -> Result<()> {
              Pick a debrid service under \"Download via\" on the game page (or Retry via one in Downloads) so it can unlock the link."
         );
     }
-    // Extension says archive but bytes disagree -> truncated or wrong file. Later RAR/7z volumes
-    // (.part02.rar, .7z.002, .r00) have no header of their own, so only first volumes are checked.
+    // Extension says archive but bytes disagree -> truncated or wrong file. Every RAR volume
+    // (.rar, .partNN.rar) starts with the RAR signature; later 7z volumes (.7z.002) are a plain
+    // byte split with no header, so only the first of those is checked.
     let mismatch = match e.as_str() {
-        "rar" if is_first_volume(path) => kind != "rar",
+        "rar" => kind != "rar",
         "7z" => kind != "7z",
         "zip" => kind != "zip",
         "001" if lname.contains(".7z.") => kind != "7z",
@@ -184,6 +185,7 @@ pub fn extract(archive: &Path, dest: &Path, low_memory: bool, rep: &mut Reporter
     let r = match ext(archive).as_str() {
         "zip" => extract_zip(archive, dest, rep),
         "7z" => extract_7z(archive, dest, rep),
+        "rar" => extract_rar(archive, dest, rep),
         "001" if n.contains(".7z.") => {
             // Split 7z volumes are a plain byte split: join and extract.
             rep.line("Joining split 7z volumes");
@@ -291,7 +293,145 @@ fn extract_zip(archive: &Path, dest: &Path, rep: &mut Reporter) -> Result<()> {
     Ok(())
 }
 
-/// RAR and anything else: use 7-Zip or unrar if installed.
+/// All volumes of the multi-part set `first` belongs to (`name.partNN.rar`), in order.
+/// A single `.rar` returns just itself.
+fn rar_volumes(first: &Path) -> Result<Vec<PathBuf>> {
+    let name = first.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let re = regex::Regex::new(r"(?i)^(.*)\.part(\d+)\.rar$").unwrap();
+    let Some(c) = re.captures(&name) else {
+        return Ok(vec![first.to_path_buf()]);
+    };
+    let base = c[1].to_lowercase();
+    let dir = first.parent().unwrap_or(Path::new("."));
+    let mut parts: Vec<(u32, PathBuf)> = fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let c = re.captures(&n)?;
+            (c[1].to_lowercase() == base).then(|| (c[2].parse().unwrap_or(0), e.path()))
+        })
+        .collect();
+    parts.sort();
+    Ok(parts.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Check a RAR set before unpacking so the error names the actual problem
+/// (a missing part, or a part that is really a web page / cut-off download).
+fn check_rar_set(first: &Path) -> Result<Vec<PathBuf>> {
+    let vols = rar_volumes(first)?;
+    let re = regex::Regex::new(r"(?i)\.part(\d+)\.rar$").unwrap();
+    let nums: Vec<u32> = vols
+        .iter()
+        .filter_map(|p| re.captures(&p.file_name()?.to_string_lossy()).and_then(|c| c[1].parse().ok()))
+        .collect();
+    if let Some(&last) = nums.last() {
+        let missing: Vec<String> = (1..=last).filter(|n| !nums.contains(n)).map(|n| format!("part {n}")).collect();
+        if !missing.is_empty() {
+            bail!("the download is incomplete: {} of this multi-part archive is missing. Retry the download.", missing.join(", "));
+        }
+    }
+    for v in &vols {
+        let mut head = [0u8; 8];
+        let n = fs::File::open(v).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+        if sniff(&head[..n]) != "rar" {
+            bail!(
+                "{} isn't a RAR file (it looks like {}): that part didn't download correctly. Delete it and retry the download.",
+                v.file_name().unwrap_or_default().to_string_lossy(),
+                if n == 0 { "an empty file" } else { sniff(&head[..n]) }
+            );
+        }
+    }
+    Ok(vols)
+}
+
+/// RAR (single or multi-part, RAR4 and RAR5) with the built-in UnRAR library, the same
+/// way Fit-Launcher does it: open the first part and let the library walk the volumes.
+/// Nothing needs to be installed, and inside a Flatpak nothing runs on the host.
+fn extract_rar(archive: &Path, dest: &Path, rep: &mut Reporter) -> Result<()> {
+    let vols = check_rar_set(archive)?;
+    let packed: u64 = vols.iter().filter_map(|v| fs::metadata(v).ok()).map(|m| m.len()).sum();
+    if vols.len() > 1 {
+        rep.line(&format!("RAR set: {} parts, {}", vols.len(), fmt_bytes(packed)));
+    }
+    use unrar_ng_sys as rar;
+    // UnRAR converts file names with the C library's locale; without a UTF-8 one,
+    // non-English file names come out garbled on Linux.
+    #[cfg(unix)]
+    {
+        static LOCALE: std::sync::Once = std::sync::Once::new();
+        LOCALE.call_once(|| unsafe {
+            for l in [c"C.UTF-8", c"en_US.UTF-8", c""] {
+                if !libc::setlocale(libc::LC_CTYPE, l.as_ptr()).is_null() {
+                    break;
+                }
+            }
+        });
+    }
+    let explain = |code: i32, what: &str| -> anyhow::Error {
+        match code {
+            rar::ERAR_MISSING_PASSWORD | rar::ERAR_BAD_PASSWORD => anyhow::anyhow!("this archive is password-protected, which Loadout can't unpack automatically"),
+            rar::ERAR_BAD_DATA | rar::ERAR_BAD_ARCHIVE | rar::ERAR_UNKNOWN_FORMAT => {
+                anyhow::anyhow!("the archive is damaged while {what}: a part didn't download completely. Retry the download.")
+            }
+            rar::ERAR_EOPEN => anyhow::anyhow!("a part of the archive couldn't be opened while {what}: it may be missing, cut off, or still in use"),
+            rar::ERAR_ECREATE | rar::ERAR_EWRITE => anyhow::anyhow!("couldn't write the unpacked files while {what}: check free disk space and folder permissions"),
+            rar::ERAR_NO_MEMORY => anyhow::anyhow!("not enough memory to unpack this archive"),
+            c => anyhow::anyhow!("UnRAR error {c} while {what}"),
+        }
+    };
+
+    let wide = |p: &Path| widestring::WideCString::from_os_str(p.as_os_str()).map_err(|_| anyhow::anyhow!("path contains a NUL character: {}", p.display()));
+    let wdest = wide(dest)?;
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
+    let name = std::ffi::CString::new(archive.to_string_lossy().as_bytes())?;
+    #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
+    let name = wide(archive)?;
+
+    struct Close(*const rar::Handle);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            unsafe { rar::RARCloseArchive(self.0) };
+        }
+    }
+
+    // No callback is registered: the library then opens each next volume itself and
+    // reports a missing one as ERAR_EOPEN.
+    let data = rar::OpenArchiveDataEx::new(name.as_ptr() as *const _, rar::RAR_OM_EXTRACT);
+    let handle = unsafe { rar::RAROpenArchiveEx(&data) };
+    if handle.is_null() || data.open_result != 0 {
+        return Err(explain(data.open_result as i32, "opening it"));
+    }
+    let _close = Close(handle);
+
+    let (mut files, mut bytes) = (0u64, 0u64);
+    loop {
+        let header = Box::new(rar::HeaderDataEx::default());
+        match unsafe { rar::RARReadHeaderEx(handle, &*header) } {
+            rar::ERAR_SUCCESS => {}
+            rar::ERAR_END_ARCHIVE => break,
+            c => return Err(explain(c, "reading its file list")),
+        }
+        // The header struct is packed: copy fields out before borrowing them.
+        let fw = header.filename_w;
+        let (flags, size_lo, size_hi) = (header.flags, header.unp_size, header.unp_size_high);
+        let end = fw.iter().position(|&c| c == 0).unwrap_or(fw.len());
+        let fname = widestring::WideStr::from_slice(unsafe { std::slice::from_raw_parts(fw.as_ptr() as *const widestring::WideChar, end) }).to_string_lossy();
+        const RHDF_DIRECTORY: u32 = 0x20;
+        if flags & RHDF_DIRECTORY == 0 {
+            files += 1;
+            bytes += ((size_hi as u64) << 32) | size_lo as u64;
+            rep.status(&format!("Extracting {fname}: {files} files, {} written ({} archive)", fmt_bytes(bytes), fmt_bytes(packed)));
+        }
+        let rc = unsafe { rar::RARProcessFileW(handle, rar::RAR_EXTRACT, wdest.as_ptr() as *const _, std::ptr::null()) };
+        if rc != rar::ERAR_SUCCESS {
+            return Err(explain(rc, &format!("unpacking {fname}")));
+        }
+    }
+    rep.line(&format!("RAR: {files} files, {} unpacked", fmt_bytes(bytes)));
+    Ok(())
+}
+
+/// Other archive types (.bz2, old-style .001 RAR splits...): use 7-Zip or unrar if installed.
 fn extract_external(archive: &Path, dest: &Path, low_memory: bool, rep: &mut Reporter) -> Result<()> {
     let mut candidates: Vec<PathBuf> = vec![];
     if cfg!(windows) {
@@ -857,8 +997,12 @@ mod tests {
         fs::write(&good, b"Rar!\x1a\x07\x01\x00rest").unwrap();
         check_payload(&good, "https://x/").unwrap();
         let p2 = d.join("game.part02.rar");
-        fs::write(&p2, b"\x00\x01 continuation bytes").unwrap();
+        fs::write(&p2, b"Rar!\x1a\x07\x01\x00 second volume").unwrap();
         check_payload(&p2, "https://x/").unwrap();
+        // a later part that's really a hoster's web page is caught too
+        let p3 = d.join("game.part03.rar");
+        fs::write(&p3, b"<html><body>Wait 30 seconds</body></html>").unwrap();
+        assert!(check_payload(&p3, "https://hoster.example/x").is_err());
         let z = d.join("rom.zip");
         fs::write(&z, b"garbage").unwrap();
         assert!(check_payload(&z, "https://x/").is_err());
@@ -907,5 +1051,87 @@ mod tests {
         assert_eq!(win_arg("/VERYSILENT"), "/VERYSILENT");
         assert_eq!(win_arg(r"C:\x y\setup.msi"), r#""C:\x y\setup.msi""#);
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+/// Real-archive tests. Run with LOADOUT_RAR_TEST_DIR pointing at a folder made by `rar`:
+///   rar5/  multi-part set   single/game.rar   expected.sha (sha256sum of the unpacked tree)
+#[cfg(test)]
+mod rar_tests {
+    use super::*;
+
+    fn tree_sha(dir: &Path) -> String {
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg("find . -type f -exec sha256sum {} + | sort -k2")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn copy_set(from: &Path, to: &Path) -> PathBuf {
+        let _ = fs::remove_dir_all(to);
+        fs::create_dir_all(to).unwrap();
+        let mut names: Vec<_> = fs::read_dir(from).unwrap().flatten().map(|e| e.file_name()).collect();
+        names.sort();
+        for n in &names {
+            fs::copy(from.join(n), to.join(n)).unwrap();
+        }
+        to.join(&names[0])
+    }
+
+    #[test]
+    fn real_rar_sets() {
+        let Some(root) = std::env::var_os("LOADOUT_RAR_TEST_DIR").map(PathBuf::from) else {
+            eprintln!("LOADOUT_RAR_TEST_DIR not set; skipping");
+            return;
+        };
+        let expected = fs::read_to_string(root.join("expected.sha")).unwrap();
+        let work = std::env::temp_dir().join(format!("loadout-rar-{}", std::process::id()));
+        let mut log = vec![];
+        let mut sink = |keep: bool, m: &str| {
+            if keep {
+                log.push(m.to_string())
+            }
+        };
+
+        // 1. full multi-part RAR5 set, opened from part01
+        let first = copy_set(&root.join("rar5"), &work.join("a"));
+        assert!(is_first_volume(&first), "{first:?}");
+        extract(&first, &work.join("a-out"), false, &mut Reporter::new(&mut sink)).unwrap();
+        assert_eq!(tree_sha(&work.join("a-out")), expected);
+
+        // 2. single compressed .rar and an old RAR4 sample
+        extract(&root.join("single/game.rar"), &work.join("b-out"), false, &mut Reporter::new(&mut sink)).unwrap();
+        assert_eq!(tree_sha(&work.join("b-out")), expected);
+        extract(&root.join("single/rar4-sample.rar"), &work.join("b4-out"), false, &mut Reporter::new(&mut sink)).unwrap();
+        assert!(fs::read_dir(work.join("b4-out")).unwrap().count() > 0);
+
+        // 3. a part is missing
+        let first = copy_set(&root.join("rar5"), &work.join("c"));
+        let gone = rar_volumes(&first).unwrap()[4].clone();
+        fs::remove_file(&gone).unwrap();
+        let e = format!("{:#}", extract(&first, &work.join("c-out"), false, &mut Reporter::new(&mut sink)).unwrap_err());
+        assert!(e.contains("part 5") && e.contains("missing"), "{e}");
+
+        // 4. a later part is really a web page
+        let first = copy_set(&root.join("rar5"), &work.join("d"));
+        let bad = rar_volumes(&first).unwrap()[2].clone();
+        fs::write(&bad, b"<html><body>Please wait</body></html>").unwrap();
+        let e = format!("{:#}", extract(&first, &work.join("d-out"), false, &mut Reporter::new(&mut sink)).unwrap_err());
+        assert!(e.contains("isn't a RAR file") && e.contains("part03"), "{e}");
+
+        // 5. the last part was cut off mid-download
+        let first = copy_set(&root.join("rar5"), &work.join("e"));
+        let last = rar_volumes(&first).unwrap().pop().unwrap();
+        let len = fs::metadata(&last).unwrap().len();
+        fs::OpenOptions::new().write(true).open(&last).unwrap().set_len(len / 2).unwrap();
+        let e = format!("{:#}", extract(&first, &work.join("e-out"), false, &mut Reporter::new(&mut sink)).unwrap_err());
+        eprintln!("truncated-part error: {e}");
+
+        drop(sink);
+        eprintln!("{}", log.join("\n"));
+        let _ = fs::remove_dir_all(&work);
     }
 }

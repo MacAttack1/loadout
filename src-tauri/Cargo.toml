@@ -1,6 +1,6 @@
 [package]
 name = "loadout"
-version = "0.5.6"
+version = "0.5.7"
 description = "Loadout - self-hosted game & ROM launcher with debrid, torrent engines and Steam import"
 edition = "2021"
 license = "GPL-3.0"
@@ -34,6 +34,12 @@ sha1 = "0.10"
 hex = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma", "zstd", "time"] }
 sevenz-rust2 = "0.18"
+# Built-in RAR extraction with the official UnRAR library (what Fit-Launcher's `unrar` crate wraps),
+# so no 7-Zip/UnRAR install is needed. The raw bindings are used directly: the wrapper crates'
+# volume-change callback reads out of bounds on multi-part archives.
+unrar-ng-sys = "0.7.7"
+widestring = "1"
+libc = "0.2"
 tar = "0.4"
 flate2 = "1"
 xz2 = "0.1"
