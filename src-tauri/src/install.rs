@@ -58,6 +58,52 @@ pub fn safe_dir_name(s: &str) -> String {
     if t.is_empty() { "Game".into() } else { t }
 }
 
+// ------------------------------------------------------------------ progress reporting
+
+/// Install progress: `line` adds a permanent entry to the job's log, `status` only
+/// updates the live status text (for ticking progress like percentages and timers).
+pub struct Reporter<'a> {
+    f: &'a mut dyn FnMut(bool, &str),
+    last_status: std::time::Instant,
+}
+
+impl<'a> Reporter<'a> {
+    pub fn new(f: &'a mut dyn FnMut(bool, &str)) -> Self {
+        Self { f, last_status: std::time::Instant::now() - std::time::Duration::from_secs(5) }
+    }
+    pub fn line(&mut self, m: &str) {
+        tracing::info!("install: {m}");
+        (self.f)(true, m);
+    }
+    /// Throttled to about one update a second.
+    pub fn status(&mut self, m: &str) {
+        if self.last_status.elapsed() >= std::time::Duration::from_millis(900) {
+            self.last_status = std::time::Instant::now();
+            (self.f)(false, m);
+        }
+    }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    let u = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < u.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{n} B") } else { format!("{v:.1} {}", u[i]) }
+}
+
+pub fn fmt_bytes_pub(n: u64) -> String {
+    fmt_bytes(n)
+}
+
+fn fmt_elapsed(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) }
+}
+
 // ------------------------------------------------------------------ payload check
 
 /// What a downloaded file actually is, from its first bytes.
@@ -131,35 +177,71 @@ pub fn check_payload(path: &Path, url: &str) -> Result<()> {
 
 // ------------------------------------------------------------------ extraction
 
-pub fn extract(archive: &Path, dest: &Path, low_memory: bool) -> Result<()> {
+pub fn extract(archive: &Path, dest: &Path, low_memory: bool, rep: &mut Reporter) -> Result<()> {
     fs::create_dir_all(dest)?;
     let n = archive.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    match ext(archive).as_str() {
-        "zip" => extract_zip(archive, dest),
-        "7z" => {
-            sevenz_rust2::decompress_file(archive, dest).with_context(|| format!("extracting {}", archive.display()))?;
-            Ok(())
-        }
+    let started = std::time::Instant::now();
+    let r = match ext(archive).as_str() {
+        "zip" => extract_zip(archive, dest, rep),
+        "7z" => extract_7z(archive, dest, rep),
         "001" if n.contains(".7z.") => {
             // Split 7z volumes are a plain byte split: join and extract.
+            rep.line("Joining split 7z volumes");
             let joined = dest.join(".loadout-joined.7z");
             join_volumes(archive, &joined)?;
-            let r = sevenz_rust2::decompress_file(&joined, dest).map_err(|e| anyhow::anyhow!("{e}"));
-            let _ = fs::remove_file(&joined);
-            r.with_context(|| format!("extracting {}", archive.display()))
-        }
-        "001" if n.contains(".zip.") => {
-            let joined = dest.join(".loadout-joined.zip");
-            join_volumes(archive, &joined)?;
-            let r = extract_zip(&joined, dest);
+            let r = extract_7z(&joined, dest, rep);
             let _ = fs::remove_file(&joined);
             r
         }
-        "tar" => Ok(tar::Archive::new(fs::File::open(archive)?).unpack(dest)?),
-        "gz" | "tgz" => Ok(tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(archive)?)).unpack(dest)?),
-        "xz" | "txz" => Ok(tar::Archive::new(xz2::read::XzDecoder::new(fs::File::open(archive)?)).unpack(dest)?),
-        _ => extract_external(archive, dest, low_memory),
+        "001" if n.contains(".zip.") => {
+            rep.line("Joining split zip volumes");
+            let joined = dest.join(".loadout-joined.zip");
+            join_volumes(archive, &joined)?;
+            let r = extract_zip(&joined, dest, rep);
+            let _ = fs::remove_file(&joined);
+            r
+        }
+        "tar" => extract_tar(tar::Archive::new(fs::File::open(archive)?), dest, rep),
+        "gz" | "tgz" => extract_tar(tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(archive)?)), dest, rep),
+        "xz" | "txz" => extract_tar(tar::Archive::new(xz2::read::XzDecoder::new(fs::File::open(archive)?)), dest, rep),
+        _ => extract_external(archive, dest, low_memory, rep),
+    };
+    r.with_context(|| format!("extracting {}", archive.display()))?;
+    rep.line(&format!("Extracted {} in {}", archive.file_name().unwrap_or_default().to_string_lossy(), fmt_elapsed(started.elapsed())));
+    Ok(())
+}
+
+fn extract_7z(archive: &Path, dest: &Path, rep: &mut Reporter) -> Result<()> {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let packed = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    sevenz_rust2::decompress_file_with_extract_fn(archive, dest, |entry, reader, path| {
+        let r = sevenz_rust2::default_entry_extract_fn(entry, reader, path);
+        if !entry.is_directory() {
+            files += 1;
+            bytes += entry.size();
+            rep.status(&format!("Extracting {}: {files} files, {} written ({} archive)", entry.name(), fmt_bytes(bytes), fmt_bytes(packed)));
+        }
+        r
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    rep.line(&format!("7z: {files} files, {} unpacked", fmt_bytes(bytes)));
+    Ok(())
+}
+
+fn extract_tar<R: Read>(mut a: tar::Archive<R>, dest: &Path, rep: &mut Reporter) -> Result<()> {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for e in a.entries()? {
+        let mut e = e?;
+        bytes += e.size();
+        files += 1;
+        let name = e.path().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        e.unpack_in(dest)?;
+        rep.status(&format!("Extracting {name}: {files} files, {}", fmt_bytes(bytes)));
     }
+    rep.line(&format!("tar: {files} files, {} unpacked", fmt_bytes(bytes)));
+    Ok(())
 }
 
 fn join_volumes(first: &Path, out: &Path) -> Result<()> {
@@ -176,10 +258,17 @@ fn join_volumes(first: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
+fn extract_zip(archive: &Path, dest: &Path, rep: &mut Reporter) -> Result<()> {
     let mut z = zip::ZipArchive::new(fs::File::open(archive)?).context("not a valid zip")?;
-    for i in 0..z.len() {
+    let count = z.len();
+    let total: u64 = (0..count).filter_map(|i| z.by_index_raw(i).ok().map(|f| f.size())).sum();
+    rep.line(&format!("zip: {count} entries, {} to unpack", fmt_bytes(total)));
+    let mut done = 0u64;
+    for i in 0..count {
         let mut f = z.by_index(i)?;
+        done += f.size();
+        let pct = if total > 0 { done * 100 / total } else { 0 };
+        rep.status(&format!("Extracting {}: {}/{count} files, {} / {} ({pct}%)", f.name(), i + 1, fmt_bytes(done), fmt_bytes(total)));
         let Some(rel) = f.enclosed_name() else { continue }; // blocks ../ path traversal
         let out = dest.join(rel);
         if f.is_dir() {
@@ -203,7 +292,7 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
 }
 
 /// RAR and anything else: use 7-Zip or unrar if installed.
-fn extract_external(archive: &Path, dest: &Path, low_memory: bool) -> Result<()> {
+fn extract_external(archive: &Path, dest: &Path, low_memory: bool, rep: &mut Reporter) -> Result<()> {
     let mut candidates: Vec<PathBuf> = vec![];
     if cfg!(windows) {
         for base in [std::env::var("ProgramFiles").ok(), std::env::var("ProgramFiles(x86)").ok()].into_iter().flatten() {
@@ -223,15 +312,61 @@ fn extract_external(archive: &Path, dest: &Path, low_memory: bool) -> Result<()>
     if name.contains("unrar") {
         cmd.arg("x").arg("-o+").arg("-y").arg(archive).arg(format!("{}{}", dest.display(), std::path::MAIN_SEPARATOR));
     } else {
-        cmd.arg("x").arg("-y").arg(format!("-o{}", dest.display())).arg(archive);
+        // -bsp1: progress to stdout, -bb1: list files as they're extracted
+        cmd.arg("x").arg("-y").arg("-bsp1").arg("-bb1").arg(format!("-o{}", dest.display())).arg(archive);
         if low_memory {
             cmd.arg("-mmt=1");
         }
     }
     no_window(&mut cmd);
-    let out = cmd.output().with_context(|| format!("running {}", tool.display()))?;
-    if !out.status.success() {
-        bail!("{} failed: {}", tool.display(), String::from_utf8_lossy(&out.stderr).trim());
+    rep.line(&format!("Using {} for {}", tool.display(), archive.file_name().unwrap_or_default().to_string_lossy()));
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().with_context(|| format!("running {}", tool.display()))?;
+    let mut stderr = child.stderr.take();
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    // 7-Zip/UnRAR redraw their progress with \r and backspaces; split on those too.
+    let pct_re = regex::Regex::new(r"(\d{1,3})%").unwrap();
+    let mut last_file = String::new();
+    let mut tail: Vec<String> = vec![];
+    if let Some(mut out) = child.stdout.take() {
+        let mut buf = [0u8; 8192];
+        let mut acc = String::new();
+        loop {
+            let n = out.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+            while let Some(pos) = acc.find(|c| c == '\n' || c == '\r' || c == '\u{8}') {
+                let piece: String = acc.drain(..=pos).collect();
+                let piece = piece.trim_matches(|c: char| c.is_whitespace() || c == '\u{8}').to_string();
+                if piece.is_empty() {
+                    continue;
+                }
+                if let Some(f) = piece.strip_prefix("- ").or_else(|| piece.strip_prefix("Extracting  ")) {
+                    last_file = f.trim().to_string();
+                }
+                if let Some(c) = pct_re.captures_iter(&piece).last() {
+                    rep.status(&format!("Extracting {}%: {last_file}", &c[1]));
+                }
+                tail.push(piece);
+                if tail.len() > 12 {
+                    tail.remove(0);
+                }
+            }
+        }
+    }
+    let status = child.wait()?;
+    let err = err_thread.join().unwrap_or_default();
+    if !status.success() {
+        let detail = if err.trim().is_empty() { tail.join(" | ") } else { err.trim().to_string() };
+        bail!("{} failed ({status}): {detail}", tool.display());
     }
     Ok(())
 }
@@ -306,7 +441,7 @@ fn find_setup(dir: &Path, hint: Option<&str>) -> Option<PathBuf> {
     best
 }
 
-fn run_setup(setup: &Path, target: &Path, s: &Settings, extra: Option<&str>) -> Result<()> {
+fn run_setup(setup: &Path, target: &Path, s: &Settings, extra: Option<&str>, rep: &mut Reporter) -> Result<()> {
     fs::create_dir_all(target)?;
     let kind = detect_setup(setup);
     let tdir = target.to_string_lossy().to_string();
@@ -328,9 +463,18 @@ fn run_setup(setup: &Path, target: &Path, s: &Settings, extra: Option<&str>) -> 
     if !user_args.is_empty() {
         args = if kind == SetupKind::Msi { [args, user_args].concat() } else { user_args.into_iter().map(|a| a.replace("{dir}", &tdir)).collect() };
     }
+    let kind_name = match kind {
+        SetupKind::Inno => "Inno Setup",
+        SetupKind::Nsis => "NSIS",
+        SetupKind::Msi => "MSI",
+        SetupKind::Unknown => "unknown installer type",
+    };
+    let name = setup.file_name().unwrap_or_default().to_string_lossy().to_string();
+    rep.line(&format!("{name}: {kind_name}, installing to {tdir}"));
+    rep.line(&format!("Arguments: {}", args.iter().map(|a| win_arg(a)).collect::<Vec<_>>().join(" ")));
     if cfg!(windows) {
-        tracing::info!("running installer {:?} {:?}", prog, args);
-        let code = run_windows(&prog, &args)?;
+        let code = run_windows_ticking(&prog, &args, &mut |el| rep.status(&format!("Running {name} silently ({kind_name})… {}", fmt_elapsed(el))))?;
+        rep.line(&format!("{name} finished with exit code {code}{}", if code == 3010 { " (restart recommended)" } else { "" }));
         // 3010 = success, reboot required (msiexec / many setups)
         if code != 0 && code != 3010 {
             bail!("installer exited with code {code}");
@@ -344,8 +488,16 @@ fn run_setup(setup: &Path, target: &Path, s: &Settings, extra: Option<&str>) -> 
         c.args(rest).arg(&prog).args(&args);
         c
     };
-    tracing::info!("running installer {:?} {:?}", prog, args);
-    let status = cmd.status().with_context(|| format!("launching {}", setup.display()))?;
+    let mut child = cmd.spawn().with_context(|| format!("launching {}", setup.display()))?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        rep.status(&format!("Running {name} through {} ({kind_name})… {}", s.install.windows_runner, fmt_elapsed(started.elapsed())));
+    };
+    rep.line(&format!("{name} finished: {status}"));
     if !status.success() {
         bail!("installer exited with {status}");
     }
@@ -370,16 +522,29 @@ pub fn win_arg(a: &str) -> String {
 /// Run a Windows program and wait for it, returning its exit code. Programs marked
 /// "requires administrator" can't be started directly (error 740), so those are
 /// started again through the normal UAC prompt.
-pub fn run_windows(prog: &Path, args: &[String]) -> Result<i32> {
+/// Like `run_windows`, calling `tick` with the elapsed time while the program runs.
+pub fn run_windows_ticking(prog: &Path, args: &[String], tick: &mut dyn FnMut(std::time::Duration)) -> Result<i32> {
     let line = args.iter().map(|a| win_arg(a)).collect::<Vec<_>>().join(" ");
-    run_windows_line(prog, &line)
+    run_windows_line(prog, &line, tick)
+}
+
+#[allow(dead_code)]
+fn wait_child(child: &mut std::process::Child, tick: &mut dyn FnMut(std::time::Duration)) -> Result<std::process::ExitStatus> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok(st);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        tick(started.elapsed());
+    }
 }
 
 #[cfg(windows)]
-fn run_windows_line(prog: &Path, line: &str) -> Result<i32> {
+fn run_windows_line(prog: &Path, line: &str, tick: &mut dyn FnMut(std::time::Duration)) -> Result<i32> {
     use std::os::windows::process::CommandExt;
-    match Command::new(prog).raw_arg(line).status() {
-        Ok(st) => return Ok(st.code().unwrap_or(-1)),
+    match Command::new(prog).raw_arg(line).spawn() {
+        Ok(mut child) => return Ok(wait_child(&mut child, tick)?.code().unwrap_or(-1)),
         Err(e) if e.raw_os_error() == Some(740) => {
             tracing::info!("{} needs administrator rights; asking through UAC", prog.display());
         }
@@ -392,12 +557,14 @@ fn run_windows_line(prog: &Path, line: &str) -> Result<i32> {
         format!("Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru", q(&prog.to_string_lossy()), q(line))
     };
     let script = format!("try {{ $p = {start}; exit $p.ExitCode }} catch {{ Write-Error $_; exit 1223 }}");
-    let out = Command::new("powershell")
+    let mut child = Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script.as_str()])
         .creation_flags(0x08000000)
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .context("starting PowerShell to request administrator rights")?;
-    let code = out.status.code().unwrap_or(-1);
+    let code = wait_child(&mut child, tick)?.code().unwrap_or(-1);
     if code == 1223 {
         bail!(
             "{} needs administrator rights and the Windows permission prompt was declined. Retry the install and choose Yes.",
@@ -408,7 +575,7 @@ fn run_windows_line(prog: &Path, line: &str) -> Result<i32> {
 }
 
 #[cfg(not(windows))]
-fn run_windows_line(_prog: &Path, _line: &str) -> Result<i32> {
+fn run_windows_line(_prog: &Path, _line: &str, _tick: &mut dyn FnMut(std::time::Duration)) -> Result<i32> {
     bail!("run_windows is only available on Windows")
 }
 
@@ -433,22 +600,33 @@ pub fn split_args(s: &str) -> Vec<String> {
     out
 }
 
-fn install_redists(dir: &Path, s: &Settings) {
+fn install_redists(dir: &Path, s: &Settings, rep: &mut Reporter) {
     if !cfg!(windows) {
         return;
     }
+    let mut found = 0;
     for e in WalkDir::new(dir).max_depth(4).into_iter().filter_map(|e| e.ok()) {
         let n = e.file_name().to_string_lossy().to_lowercase();
         let p = e.path();
-        if s.install.install_directx && n == "dxsetup.exe" {
-            if let Err(e) = run_windows(p, &["/silent".into()]) {
-                tracing::warn!("DirectX setup: {e:#}");
-            }
+        let args: Vec<String> = if s.install.install_directx && n == "dxsetup.exe" {
+            vec!["/silent".into()]
         } else if s.install.install_vcredist && (n.starts_with("vcredist") || n.starts_with("vc_redist")) && n.ends_with(".exe") {
-            if let Err(e) = run_windows(p, &["/install".into(), "/quiet".into(), "/norestart".into()]) {
-                tracing::warn!("VC++ redistributable: {e:#}");
-            }
+            vec!["/install".into(), "/quiet".into(), "/norestart".into()]
+        } else {
+            continue;
+        };
+        found += 1;
+        rep.line(&format!("Redistributable: {}", e.file_name().to_string_lossy()));
+        let shown = e.file_name().to_string_lossy().to_string();
+        match run_windows_ticking(p, &args, &mut |el| rep.status(&format!("Installing {shown}… {}", fmt_elapsed(el)))) {
+            // 1638 = a newer version is already installed, 3010 = done, restart recommended
+            Ok(c) if c == 0 || c == 1638 || c == 3010 => rep.line(&format!("  {shown}: ok (exit {c})")),
+            Ok(c) => rep.line(&format!("  {shown}: exit code {c} (continuing)")),
+            Err(err) => rep.line(&format!("  {shown}: {err:#} (continuing)")),
         }
+    }
+    if found == 0 {
+        rep.line("No DirectX/VC++ redistributables shipped with this game");
     }
 }
 
@@ -505,7 +683,9 @@ fn main_rom(dir: &Path) -> Option<PathBuf> {
 
 // ------------------------------------------------------------------ entry point
 
-pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, mut log: impl FnMut(&str)) -> Result<Installed> {
+pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, rep: &mut Reporter) -> Result<Installed> {
+    let total: u64 = files.iter().filter_map(|f| fs::metadata(f).ok()).map(|m| m.len()).sum();
+    rep.line(&format!("Installing \"{}\" ({}) from {} file(s), {}", entry.title, entry.platform, files.len(), fmt_bytes(total)));
     let is_rom = entry.install.kind == InstallKind::Rom || entry.platform != "pc";
     if files.is_empty() {
         bail!("nothing was downloaded");
@@ -522,11 +702,12 @@ pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, mut log: i
             let keep_zip = ext(f) == "zip" && matches!(entry.platform.as_str(), "nes" | "snes" | "gb" | "gbc" | "gba" | "genesis" | "n64" | "mastersystem" | "gamegear" | "pcengine");
             if is_archive(f) && !keep_zip {
                 if is_first_volume(f) {
-                    log(&format!("Extracting {}", f.file_name().unwrap().to_string_lossy()));
-                    extract(f, &target_dir, s.install.limit_2gb)?;
+                    rep.line(&format!("Extracting {}", f.file_name().unwrap().to_string_lossy()));
+                    extract(f, &target_dir, s.install.limit_2gb, rep)?;
                 }
             } else {
                 let to = target_dir.join(f.file_name().unwrap());
+                rep.line(&format!("Placing {} in {}", f.file_name().unwrap().to_string_lossy(), target_dir.display()));
                 move_file(f, &to)?;
             }
         }
@@ -535,6 +716,10 @@ pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, mut log: i
         } else {
             Some(target_dir.join(files[0].file_name().unwrap()))
         };
+        match &target {
+            Some(t) => rep.line(&format!("ROM ready: {}", t.display())),
+            None => rep.line("Couldn't find the main ROM file; pick it in the Library"),
+        }
         if s.install.auto_clean {
             for f in files {
                 if f.exists() && is_archive(f) {
@@ -566,19 +751,19 @@ pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, mut log: i
             let staging = s.general.download_dir.join(format!(".staging-{}", crate::sources::slug(&entry.title)));
             let _ = fs::remove_dir_all(&staging);
             for f in files.iter().filter(|f| is_archive(f) && is_first_volume(f)) {
-                log(&format!("Extracting {}", f.file_name().unwrap().to_string_lossy()));
-                extract(f, &staging, s.install.limit_2gb)?;
+                rep.line(&format!("Extracting {} into {}", f.file_name().unwrap().to_string_lossy(), staging.display()));
+                extract(f, &staging, s.install.limit_2gb, rep)?;
             }
             flatten_single_dir(&staging)?;
             let setup = find_setup(&staging, entry.install.setup.as_deref());
             let looks_like_installer = setup.is_some() && find_game_exe(&staging, &entry.title).map(|e| Some(&e) == setup.as_ref()).unwrap_or(true);
             if entry.install.setup.is_some() || looks_like_installer {
                 let setup = setup.unwrap();
-                log(&format!("Running installer {}", setup.file_name().unwrap().to_string_lossy()));
-                run_setup(&setup, &install_dir, s, entry.install.setup_args.as_deref())?;
+                rep.line(&format!("Archive contains an installer: {}", setup.file_name().unwrap().to_string_lossy()));
+                run_setup(&setup, &install_dir, s, entry.install.setup_args.as_deref(), rep)?;
                 let _ = fs::remove_dir_all(&staging);
             } else {
-                log("Moving game files");
+                rep.line(&format!("Moving game files to {}", install_dir.display()));
                 move_tree(&staging, &install_dir)?;
             }
         }
@@ -589,8 +774,8 @@ pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, mut log: i
                 .or_else(|| files.iter().find(|f| matches!(ext(f).as_str(), "exe" | "msi")))
                 .cloned()
                 .context("no installer found in the download")?;
-            log(&format!("Running installer {}", setup.file_name().unwrap().to_string_lossy()));
-            run_setup(&setup, &install_dir, s, entry.install.setup_args.as_deref())?;
+            rep.line(&format!("Running installer {}", setup.file_name().unwrap().to_string_lossy()));
+            run_setup(&setup, &install_dir, s, entry.install.setup_args.as_deref(), rep)?;
         }
         InstallKind::Portable | InstallKind::Auto | InstallKind::Rom => {
             for f in files {
@@ -599,8 +784,7 @@ pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, mut log: i
         }
     }
 
-    log("Installing redistributables");
-    install_redists(&install_dir, s);
+    install_redists(&install_dir, s, rep);
 
     let target = entry
         .install
@@ -609,11 +793,18 @@ pub fn install(entry: &CatalogEntry, files: &[PathBuf], s: &Settings, mut log: i
         .map(|e| install_dir.join(e))
         .filter(|p| p.exists())
         .or_else(|| find_game_exe(&install_dir, &entry.title));
+    match &target {
+        Some(t) => rep.line(&format!("Game executable: {}", t.strip_prefix(&install_dir).unwrap_or(t).display())),
+        None => rep.line("Couldn't pick a game executable automatically; set it in the Library"),
+    }
 
     if s.install.auto_clean {
+        let mut freed = 0;
         for f in files {
+            freed += fs::metadata(f).map(|m| m.len()).unwrap_or(0);
             let _ = fs::remove_file(f);
         }
+        rep.line(&format!("Auto-clean: removed downloaded files ({})", fmt_bytes(freed)));
     }
     Ok(Installed { install_dir, target, args: entry.install.args.clone(), is_rom: false })
 }
@@ -706,7 +897,8 @@ mod tests {
             z.write_all(b"hello").unwrap();
             z.finish().unwrap();
         }
-        extract(&zp, &d.join("out"), false).unwrap();
+        let mut sink = |_: bool, _: &str| {};
+        extract(&zp, &d.join("out"), false, &mut Reporter::new(&mut sink)).unwrap();
         assert_eq!(fs::read(d.join("out/inner/rom.sfc")).unwrap(), b"hello");
         assert_eq!(split_args(r#"/DIR="C:\Games\X Y" /S"#), vec![r"/DIR=C:\Games\X Y", "/S"]);
         assert_eq!(win_arg(r"/D=C:\Games\Some Game"), r"/D=C:\Games\Some Game");

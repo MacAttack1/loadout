@@ -82,6 +82,9 @@ pub struct Job {
     pub install_requested: bool,
     #[serde(default)]
     pub route: Route,
+    /// Timestamped history of what happened (shown under "Details").
+    #[serde(default)]
+    pub log: Vec<String>,
 }
 
 pub struct Jobs {
@@ -155,6 +158,20 @@ impl Jobs {
         }
     }
 
+    /// Add a line to a job's log and show it as the current status.
+    pub fn log(&self, id: &str, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::info!("job {id}: {msg}");
+        let stamp = chrono::Local::now().format("%H:%M:%S");
+        self.update(id, |j| {
+            j.log.push(format!("[{stamp}] {msg}"));
+            if j.log.len() > 500 {
+                j.log.drain(..j.log.len() - 500);
+            }
+            j.message = msg;
+        });
+    }
+
     pub fn enqueue(self: &Arc<Self>, ctx: Arc<Ctx>, entry: CatalogEntry, install_now: bool, route: Route) -> Job {
         // One job per catalog entry: re-queue an existing failed/paused one instead of duplicating.
         if let Some(existing) = self.jobs.read().iter().find(|j| j.entry.id == entry.id && j.state != JobState::Done && j.state != JobState::Cancelled).cloned() {
@@ -182,6 +199,7 @@ impl Jobs {
             created: chrono::Utc::now().to_rfc3339(),
             install_requested: install_now,
             route,
+            log: vec![],
         };
         self.jobs.write().push(job.clone());
         self.save();
@@ -212,6 +230,7 @@ impl Jobs {
                     let paused = me.get(&id).map(|j| j.state == JobState::Paused || j.state == JobState::Cancelled).unwrap_or(false);
                     if !paused {
                         tracing::error!("job {id} failed: {e:#}");
+                        me.log(&id, format!("Failed: {e:#}"));
                         me.update(&id, |j| {
                             j.state = JobState::Failed;
                             j.speed = 0;
@@ -233,6 +252,7 @@ impl Jobs {
                 j.message = "Paused".into();
             }
         });
+        self.log(id, "Paused");
         if let Some(t) = self.tokens.lock().get(id) {
             t.cancel();
         }
@@ -342,15 +362,27 @@ async fn run(ctx: &Ctx, id: &str, cancel: &CancellationToken) -> Result<()> {
             jobs.update(id, |j| j.files.clear());
             already_downloaded = false;
             files.clear();
-            tracing::warn!("discarded bad earlier download: {e:#}");
+            jobs.log(id, format!("Earlier download was bad and was discarded: {e:#}"));
         }
     }
 
+    let route = jobs.get(id).map(|j| j.route).unwrap_or_default();
+    jobs.log(id, format!(
+        "Starting \"{}\" ({}), route: {}",
+        entry.title,
+        entry.platform,
+        match route {
+            Route::Auto => "Automatic".to_string(),
+            Route::Direct => "Direct".to_string(),
+            Route::Debrid(p) => p.info().name.to_string(),
+        }
+    ));
+    if already_downloaded {
+        jobs.log(id, format!("Reusing {} file(s) downloaded earlier", files.len()));
+    }
     if !already_downloaded {
-        jobs.update(id, |j| {
-            j.state = JobState::Resolving;
-            j.message = "Resolving download links".into();
-        });
+        jobs.update(id, |j| j.state = JobState::Resolving);
+        jobs.log(id, "Resolving download links");
         let plan = resolve(ctx, &s, &http, &entry, src.as_ref(), id, cancel).await?;
         files = match plan {
             Plan::Direct(links) => download_direct(ctx, &s, &http, &links, &dir, src.as_ref(), id, cancel).await?,
@@ -377,6 +409,7 @@ async fn run(ctx: &Ctx, id: &str, cancel: &CancellationToken) -> Result<()> {
                     let _ = std::fs::remove_file(local);
                     bail!("Checksum mismatch for {} (the file was deleted, retry to download it again)", rf.name);
                 }
+                jobs.log(id, format!("Checksum OK: {}", rf.name));
             }
         }
     }
@@ -393,6 +426,7 @@ async fn run(ctx: &Ctx, id: &str, cancel: &CancellationToken) -> Result<()> {
     }
 
     // Install
+    jobs.log(id, "Download complete, installing");
     jobs.update(id, |j| {
         j.state = JobState::Installing;
         j.speed = 0;
@@ -405,10 +439,15 @@ async fn run(ctx: &Ctx, id: &str, cancel: &CancellationToken) -> Result<()> {
     let jobs2 = jobs.clone();
     let id2 = id.to_string();
     let installed = tokio::task::spawn_blocking(move || {
-        install::install(&entry2, &files2, &s2, |m| {
-            let m = format!("Installing: {m}");
-            jobs2.update(&id2, |j| j.message = m)
-        })
+        let mut sink = |line: bool, m: &str| {
+            if line {
+                jobs2.log(&id2, m);
+            } else {
+                let m = m.to_string();
+                jobs2.update(&id2, |j| j.message = m);
+            }
+        };
+        install::install(&entry2, &files2, &s2, &mut install::Reporter::new(&mut sink))
     })
     .await?
     .map_err(|e| {
@@ -439,13 +478,15 @@ async fn run(ctx: &Ctx, id: &str, cancel: &CancellationToken) -> Result<()> {
             j.state = JobState::Importing;
             j.message = "Adding to Steam".into();
         });
+        jobs.log(id, "Adding to Steam");
         match import_to_steam(&s, &http, &item, src.as_ref()).await {
             Ok(app_id) => {
+                jobs.log(id, format!("Added to Steam (shortcut id {app_id})"));
                 item.steam_app_id = Some(app_id);
                 ctx.library.update(&item.id, |i| i.steam_app_id = Some(app_id));
             }
             Err(e) => {
-                tracing::warn!("Steam import failed: {e:#}");
+                jobs.log(id, format!("Steam import failed: {e:#}"));
                 jobs.update(id, |j| j.error = Some(format!("Installed, but Steam import failed: {e:#}")));
             }
         }
@@ -460,6 +501,7 @@ async fn run(ctx: &Ctx, id: &str, cancel: &CancellationToken) -> Result<()> {
     }
 
     let note = if item.target.is_none() { " (pick its executable in the Library)" } else { "" };
+    jobs.log(id, format!("Done: installed to {}{note}", item.install_dir.display()));
     jobs.update(id, |j| {
         j.state = JobState::Done;
         j.message = format!("Installed{note}");
@@ -556,6 +598,7 @@ async fn resolve(
                 }
                 match got {
                     Some((links, via)) => {
+                        ctx.jobs.log(id, format!("{via} unlocked {} -> {} link(s)", f.name, links.len()));
                         ctx.jobs.update(id, |j| j.via = via.to_string());
                         for l in links {
                             out.push((l, false, f.sha256.clone()));
@@ -582,6 +625,8 @@ async fn resolve(
                 let host = url::Url::parse(&f.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
                 bail!("{} is on {host}, a file host that needs a debrid service. Add a debrid API key in Settings > Debrid, then Retry.", f.name);
             }
+            let host = url::Url::parse(&f.url).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+            ctx.jobs.log(id, format!("{}: direct from {host}{}", f.name, if own { " (your source)" } else { "" }));
             out.push((DirectLink { url: f.url.clone(), filename: f.name.clone(), size: f.size }, own, f.sha256.clone()));
         }
         if ctx.jobs.get(id).map(|j| j.via.is_empty()).unwrap_or(true) {
@@ -615,10 +660,8 @@ async fn resolve(
                 }
             }
             let name = d.provider.info().name;
-            ctx.jobs.update(id, |j| {
-                j.via = name.to_string();
-                j.message = format!("{name} is fetching the torrent");
-            });
+            ctx.jobs.update(id, |j| j.via = name.to_string());
+            ctx.jobs.log(id, format!("Sending torrent to {name}"));
             let jobs = ctx.jobs.clone();
             let idc = id.to_string();
             match d
@@ -710,11 +753,14 @@ async fn download_direct(
         out.push(dest.clone());
         if let (Some(sz), Ok(m)) = (link.size, std::fs::metadata(&dest)) {
             if m.len() == sz {
+                jobs.log(id, format!("{name}: already downloaded ({})", crate::install::fmt_bytes_pub(sz)));
                 done_before.fetch_add(sz, Ordering::Relaxed);
                 continue;
             }
         }
         let label = format!("Downloading {} ({}/{})", name, i + 1, links.len());
+        jobs.log(id, format!("Downloading {name} ({}/{}){}", i + 1, links.len(), link.size.map(|s| format!(", {}", crate::install::fmt_bytes_pub(s))).unwrap_or_default()));
+        let file_started = Instant::now();
 
         match s.engines.http {
             HttpEngine::Builtin => {
@@ -749,6 +795,9 @@ async fn download_direct(
                     }
                 }
                 install::check_payload(&dest, &link.url)?;
+                let got = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                let secs = file_started.elapsed().as_secs_f64().max(0.001);
+                jobs.log(id, format!("{name}: done, {} in {:.0}s ({}/s)", crate::install::fmt_bytes_pub(got), secs, crate::install::fmt_bytes_pub((got as f64 / secs) as u64)));
                 done_before.fetch_add(progress.total.load(Ordering::Relaxed).max(progress.downloaded.load(Ordering::Relaxed)), Ordering::Relaxed);
             }
             HttpEngine::Aria2 => {
@@ -781,6 +830,7 @@ async fn download_direct(
                     })
                     .await?;
                 install::check_payload(&dest, &link.url)?;
+                jobs.log(id, format!("{name}: done via aria2, {} in {:.0}s", crate::install::fmt_bytes_pub(st.total), file_started.elapsed().as_secs_f64()));
                 done_before.fetch_add(st.total, Ordering::Relaxed);
             }
         }

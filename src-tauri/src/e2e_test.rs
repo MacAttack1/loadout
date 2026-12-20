@@ -66,7 +66,12 @@ async fn e2e_scrape_download_install_steam() {
             eprintln!("downloaded {} ({} bytes)", f.name, std::fs::metadata(&dest).unwrap().len());
             files.push(dest);
         }
-        let inst = install::install(e, &files, &s, |m| eprintln!("  install: {m}")).unwrap();
+        let mut print = |line: bool, m: &str| {
+            if line {
+                eprintln!("  install: {m}")
+            }
+        };
+        let inst = install::install(e, &files, &s, &mut install::Reporter::new(&mut print)).unwrap();
         eprintln!("  -> {:?} target={:?}", inst.install_dir, inst.target);
         assert!(inst.target.as_ref().map(|t| t.exists()).unwrap_or(false), "no target for {}", e.title);
 

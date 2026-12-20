@@ -15,6 +15,7 @@ export interface Job {
   id: string; entry: CatalogEntry; state: JobState; progress: number; downloaded: number; total: number; speed: number;
   eta_secs?: number | null; peers?: number | null; message: string; error?: string | null; via: string; files: string[]; created: string;
   route: Route;
+  log: string[];
 }
 export interface LibraryItem {
   id: string; source_id: string; title: string; platform: string; version?: string | null; cover?: string | null;

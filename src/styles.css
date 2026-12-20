@@ -186,3 +186,7 @@ pre { white-space: pre-wrap; text-align: left; }
 #update-banner { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); z-index: 300; width: min(560px, 90vw);
   background: var(--panel); border: 1px solid var(--accent); border-radius: 12px; padding: 12px 16px; box-shadow: 0 10px 40px rgba(0,0,0,.45); }
 #update-banner .bar { margin: 10px 0 0; }
+
+.job-log { margin: 10px 0 0; max-height: 260px; overflow-y: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; font: 12px/1.5 ui-monospace, "Cascadia Code", Consolas, monospace; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
+.btn.ghost.on { border-color: var(--accent); }

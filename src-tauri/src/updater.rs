@@ -62,6 +62,23 @@ fn command_ok(prog: &str, args: &[&str]) -> bool {
     std::process::Command::new(prog).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
 }
 
+/// Windows paths compared case-insensitively, without the `\\?\` prefix canonicalize() adds.
+fn win_norm(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    s.strip_prefix(r"\\?\").map(String::from).unwrap_or(s)
+}
+
+fn windows_kind(exe: &Path) -> InstallKind {
+    let e = win_norm(exe);
+    let under = |var: &str| std::env::var(var).ok().map(|v| win_norm(Path::new(&v))).filter(|v| !v.is_empty()).map(|v| e.starts_with(&format!("{}\\", v.trim_end_matches('\\')))).unwrap_or(false);
+    if under("ProgramFiles") || under("ProgramFiles(x86)") || under("ProgramW6432") {
+        return InstallKind::Msi;
+    }
+    // The setup .exe installs per-user (normally %LOCALAPPDATA%\Loadout) next to uninstall.exe.
+    // Anything else (custom folder, portable copy) also updates through the setup, which keeps its folder.
+    InstallKind::Nsis
+}
+
 pub fn install_kind() -> InstallKind {
     if cfg!(debug_assertions) {
         return InstallKind::Manual;
@@ -72,19 +89,11 @@ pub fn install_kind() -> InstallKind {
     if std::env::var_os("APPIMAGE").is_some() {
         return InstallKind::AppImage;
     }
-    let exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).unwrap_or_default();
+    let exe = std::env::current_exe().unwrap_or_default();
     if cfg!(windows) {
-        // The setup .exe installs per-user under %LOCALAPPDATA%; the MSI installs to Program Files.
-        let local = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-        if !local.as_os_str().is_empty() && exe.starts_with(&local) {
-            return InstallKind::Nsis;
-        }
-        let pf = [std::env::var("ProgramFiles").ok(), std::env::var("ProgramFiles(x86)").ok()];
-        if pf.iter().flatten().any(|p| exe.starts_with(p)) {
-            return InstallKind::Msi;
-        }
-        return InstallKind::Manual;
+        return windows_kind(&exe);
     }
+    let exe = exe.canonicalize().unwrap_or(exe);
     if exe.starts_with("/usr") {
         let e = exe.to_string_lossy().to_string();
         if command_ok("dpkg", &["-S", &e]) {
@@ -298,6 +307,8 @@ mod tests {
         assert!(version_gt("0.4.10", "0.4.9"));
         assert!(version_gt("0.5.0", "0.4.1"));
         assert!(!version_gt("0.4.1", "0.4.1"));
+        // canonicalize() on Windows adds \\?\ ; detection must not care about it or about case
+        assert_eq!(win_norm(Path::new(r"\\?\C:\Users\Colby\AppData\Local\Loadout\loadout.exe")), r"c:\users\colby\appdata\local\loadout\loadout.exe");
     }
 }
 

@@ -545,7 +545,7 @@ export function renderSettings(main: HTMLElement) {
               else if (u.newer && u.latest) {
                 upd.textContent = `v${u.latest} available (you have v${u.current}, installed as ${u.install_label})`;
                 if (u.can_install) updAction.append(h("button", { class: "btn small primary", onclick: () => runUpdate(u.latest!) }, `Update to v${u.latest} & restart`));
-                else if (u.url) updAction.append(h("button", { class: "btn small", onclick: () => openUrl(u.url!) }, "Open release page"));
+                else upd.textContent = `v${u.latest} is available, but this copy (${u.install_label}) can't replace itself. Install it once from the release, and later updates will install themselves.`;
               } else upd.textContent = `You're on the latest version (v${u.current}, ${u.install_label})`;
             } catch (e) { upd.textContent = errText(e); }
           },

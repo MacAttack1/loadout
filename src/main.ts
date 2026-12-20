@@ -364,6 +364,16 @@ function addLinkDialog() {
 
 // ------------------------------------------------------------------ downloads
 
+/** Job ids whose Details panel is open (kept across re-renders). */
+const openDetails = new Set<string>();
+
+function logPanel(j: Job) {
+  const pre = h("pre", { class: "job-log" }, (j.log ?? []).slice(-300).join("\n") || "No details yet.");
+  // stick to the bottom like a terminal
+  requestAnimationFrame(() => (pre.scrollTop = pre.scrollHeight));
+  return pre;
+}
+
 const STATE_CLASS: Record<string, string> = { Done: "ok", Failed: "err", Cancelled: "muted", Paused: "warn", Downloaded: "ok" };
 
 function jobRow(j: Job) {
@@ -386,6 +396,17 @@ function jobRow(j: Job) {
     const lib = store.library.find((l) => l.id === j.entry.id);
     if (lib) actions.append(h("button", { class: "btn small primary", onclick: () => play(lib.id) }, "Play"));
   }
+  actions.append(
+    h("button", {
+      class: `btn small ghost ${openDetails.has(j.id) ? "on" : ""}`,
+      title: "Show what Loadout is doing step by step",
+      onclick: () => {
+        if (openDetails.has(j.id)) openDetails.delete(j.id);
+        else openDetails.add(j.id);
+        document.getElementById(`job-${j.id}`)?.replaceWith(jobRow(j));
+      },
+    }, openDetails.has(j.id) ? "Hide details" : "Details"),
+  );
   if (j.state !== "Done" && j.state !== "Cancelled")
     actions.append(
       h("button", {
@@ -416,6 +437,7 @@ function jobRow(j: Job) {
     h("div", { class: "bar" }, h("div", { class: `fill ${active ? "anim" : ""}`, style: `width:${Math.min(100, j.progress).toFixed(1)}%` })),
     h("div", { class: "job-meta" }, h("span", null, j.message), h("span", { class: "muted" }, stats)),
     j.error ? h("div", { class: "job-error" }, j.error) : null,
+    openDetails.has(j.id) ? logPanel(j) : null,
   );
 }
 
@@ -608,7 +630,7 @@ async function autoUpdate() {
     const u = await api.checkUpdates();
     if (!u.newer || !u.latest) return;
     if (s.updates.auto_install && u.can_install) runUpdate(u.latest);
-    else toast(`Loadout v${u.latest} is available. Settings > Cache & Updates to install it.`, "info", 10000);
+    else if (u.can_install) toast(`Loadout v${u.latest} is available. Settings > Cache & Updates > Update & restart.`, "info", 10000);
   } catch {
     /* offline: try again next time */
   }
