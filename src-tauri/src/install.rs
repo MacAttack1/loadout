@@ -328,11 +328,16 @@ fn run_setup(setup: &Path, target: &Path, s: &Settings, extra: Option<&str>) -> 
     if !user_args.is_empty() {
         args = if kind == SetupKind::Msi { [args, user_args].concat() } else { user_args.into_iter().map(|a| a.replace("{dir}", &tdir)).collect() };
     }
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new(&prog);
-        c.args(&args);
-        c
-    } else {
+    if cfg!(windows) {
+        tracing::info!("running installer {:?} {:?}", prog, args);
+        let code = run_windows(&prog, &args)?;
+        // 3010 = success, reboot required (msiexec / many setups)
+        if code != 0 && code != 3010 {
+            bail!("installer exited with code {code}");
+        }
+        return Ok(());
+    }
+    let mut cmd = {
         let runner = split_args(&s.install.windows_runner);
         let (bin, rest) = runner.split_first().context("Set a Windows runner (e.g. wine) in Settings > Install to run Windows installers on Linux")?;
         let mut c = crate::sandbox::host(bin);
@@ -345,6 +350,66 @@ fn run_setup(setup: &Path, target: &Path, s: &Settings, extra: Option<&str>) -> 
         bail!("installer exited with {status}");
     }
     Ok(())
+}
+
+/// Quote one argument the way Windows installers expect it:
+/// NSIS `/D=` must stay unquoted (even with spaces), `KEY=value with spaces` becomes
+/// `KEY="value with spaces"` (Inno `/DIR=`, msiexec properties), anything else is wrapped whole.
+pub fn win_arg(a: &str) -> String {
+    if a.starts_with("/D=") || !a.contains(' ') {
+        return a.to_string();
+    }
+    if let Some((k, v)) = a.split_once('=') {
+        if !k.contains(' ') {
+            return format!("{k}=\"{v}\"");
+        }
+    }
+    format!("\"{a}\"")
+}
+
+/// Run a Windows program and wait for it, returning its exit code. Programs marked
+/// "requires administrator" can't be started directly (error 740), so those are
+/// started again through the normal UAC prompt.
+pub fn run_windows(prog: &Path, args: &[String]) -> Result<i32> {
+    let line = args.iter().map(|a| win_arg(a)).collect::<Vec<_>>().join(" ");
+    run_windows_line(prog, &line)
+}
+
+#[cfg(windows)]
+fn run_windows_line(prog: &Path, line: &str) -> Result<i32> {
+    use std::os::windows::process::CommandExt;
+    match Command::new(prog).raw_arg(line).status() {
+        Ok(st) => return Ok(st.code().unwrap_or(-1)),
+        Err(e) if e.raw_os_error() == Some(740) => {
+            tracing::info!("{} needs administrator rights; asking through UAC", prog.display());
+        }
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("launching {}", prog.display()))),
+    }
+    let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let start = if line.is_empty() {
+        format!("Start-Process -FilePath {} -Verb RunAs -Wait -PassThru", q(&prog.to_string_lossy()))
+    } else {
+        format!("Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru", q(&prog.to_string_lossy()), q(line))
+    };
+    let script = format!("try {{ $p = {start}; exit $p.ExitCode }} catch {{ Write-Error $_; exit 1223 }}");
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script.as_str()])
+        .creation_flags(0x08000000)
+        .output()
+        .context("starting PowerShell to request administrator rights")?;
+    let code = out.status.code().unwrap_or(-1);
+    if code == 1223 {
+        bail!(
+            "{} needs administrator rights and the Windows permission prompt was declined. Retry the install and choose Yes.",
+            prog.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        );
+    }
+    Ok(code)
+}
+
+#[cfg(not(windows))]
+fn run_windows_line(_prog: &Path, _line: &str) -> Result<i32> {
+    bail!("run_windows is only available on Windows")
 }
 
 pub fn split_args(s: &str) -> Vec<String> {
@@ -376,9 +441,13 @@ fn install_redists(dir: &Path, s: &Settings) {
         let n = e.file_name().to_string_lossy().to_lowercase();
         let p = e.path();
         if s.install.install_directx && n == "dxsetup.exe" {
-            let _ = Command::new(p).arg("/silent").status();
+            if let Err(e) = run_windows(p, &["/silent".into()]) {
+                tracing::warn!("DirectX setup: {e:#}");
+            }
         } else if s.install.install_vcredist && (n.starts_with("vcredist") || n.starts_with("vc_redist")) && n.ends_with(".exe") {
-            let _ = Command::new(p).args(["/install", "/quiet", "/norestart"]).status();
+            if let Err(e) = run_windows(p, &["/install".into(), "/quiet".into(), "/norestart".into()]) {
+                tracing::warn!("VC++ redistributable: {e:#}");
+            }
         }
     }
 }
@@ -640,6 +709,11 @@ mod tests {
         extract(&zp, &d.join("out"), false).unwrap();
         assert_eq!(fs::read(d.join("out/inner/rom.sfc")).unwrap(), b"hello");
         assert_eq!(split_args(r#"/DIR="C:\Games\X Y" /S"#), vec![r"/DIR=C:\Games\X Y", "/S"]);
+        assert_eq!(win_arg(r"/D=C:\Games\Some Game"), r"/D=C:\Games\Some Game");
+        assert_eq!(win_arg(r"/DIR=C:\Games\Some Game"), r#"/DIR="C:\Games\Some Game""#);
+        assert_eq!(win_arg(r"INSTALLDIR=C:\A B"), r#"INSTALLDIR="C:\A B""#);
+        assert_eq!(win_arg("/VERYSILENT"), "/VERYSILENT");
+        assert_eq!(win_arg(r"C:\x y\setup.msi"), r#""C:\x y\setup.msi""#);
         let _ = fs::remove_dir_all(&d);
     }
 }
