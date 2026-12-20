@@ -31,6 +31,10 @@ export interface Source {
   auth: "None" | "Basic" | "Bearer" | "Header"; auth_user: string; auth_header: string; scrape_depth: number; refresh_minutes: number;
   sitemap_url: string; sitemap_filter: string; page_filter: string; concurrency: number;
 }
+export interface UpdateInfo {
+  current: string; latest?: string | null; url?: string | null; newer: boolean;
+  install_kind: "nsis" | "msi" | "appimage" | "flatpak" | "deb" | "rpm" | "manual"; install_label: string; can_install: boolean; notes?: string | null;
+}
 export interface IndexStats { pages: number; fetched: number; reused: number; failed: number; entries: number }
 export interface SourceReport { source: string; mode: string; count: number; stats?: IndexStats | null }
 export interface IndexProgress { source: string; phase: string; done: number; total: number }
@@ -53,7 +57,7 @@ export interface Settings {
   sources: Source[];
   steam: { auto_import: boolean; steam_path: string; user_ids: string[]; restart_steam: boolean; add_artwork: boolean; tag: string; remove_on_uninstall: boolean };
   emulators: Emulator[];
-  updates: { check_on_start: boolean; repo: string };
+  updates: { check_on_start: boolean; auto_install: boolean; repo: string };
 }
 
 export const api = {
@@ -89,7 +93,8 @@ export const api = {
   uninstall: (id: string, deleteFiles: boolean) => invoke<void>("uninstall_game", { id, deleteFiles }),
   steamInfo: () => invoke<{ root: string | null; users: { id: string; name?: string | null }[] }>("steam_info"),
   engineInfo: () => invoke<{ aria2: string | null; platform: string; version: string }>("engine_info"),
-  checkUpdates: () => invoke<{ current: string; latest?: string | null; url?: string | null; newer: boolean }>("check_updates"),
+  checkUpdates: () => invoke<UpdateInfo>("check_updates"),
+  installUpdate: () => invoke<void>("install_update"),
   openPath: (path: string) => invoke<void>("open_path", { path }),
 };
 

@@ -397,12 +397,14 @@ impl Default for Emulator {
 #[serde(default)]
 pub struct Updates {
     pub check_on_start: bool,
+    /// Download, install and restart into new versions without asking (waits for active downloads).
+    pub auto_install: bool,
     /// GitHub "owner/repo" whose releases are checked.
     pub repo: String,
 }
 impl Default for Updates {
     fn default() -> Self {
-        Self { check_on_start: true, repo: "MacAttack1/loadout".into() }
+        Self { check_on_start: true, auto_install: true, repo: "MacAttack1/loadout".into() }
     }
 }
 

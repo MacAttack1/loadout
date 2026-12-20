@@ -553,9 +553,64 @@ async function boot() {
   const mins = Math.min(...store.settings.sources.filter((s) => s.enabled && s.refresh_minutes > 0).map((s) => s.refresh_minutes), Infinity);
   if (isFinite(mins)) setInterval(() => refreshCatalog(true), mins * 60_000);
   if (store.settings.updates.check_on_start && store.settings.updates.repo) {
-    api.checkUpdates().then((u) => {
-      if (u.newer && u.url) toast(`Update available: v${u.latest}. Open Settings > Cache & Updates.`, "info", 10000);
-    }).catch(() => {});
+    autoUpdate();
+    setInterval(autoUpdate, 6 * 60 * 60_000); // keep checking while the app stays open
+  }
+}
+
+// ------------------------------------------------------------------ updates
+
+const BUSY: Job["state"][] = ["Verifying", "Installing", "Importing"];
+let updating = false;
+
+/** Banner shown while an update downloads and installs. */
+function updateBanner(text: string, pct?: number) {
+  let el = document.getElementById("update-banner");
+  if (!el) {
+    el = h("div", { id: "update-banner" }, h("div", { class: "ub-text" }), h("div", { class: "bar" }, h("div", { class: "fill anim" })));
+    document.body.appendChild(el);
+  }
+  (el.querySelector(".ub-text") as HTMLElement).textContent = text;
+  (el.querySelector(".fill") as HTMLElement).style.width = pct == null ? "100%" : `${pct.toFixed(0)}%`;
+}
+
+/** Download + install + restart. Waits for installs in progress; running downloads resume after the restart. */
+export async function runUpdate(version: string) {
+  if (updating) return;
+  updating = true;
+  const busy = () => [...store.jobs.values()].some((j) => BUSY.includes(j.state));
+  if (busy()) {
+    updateBanner(`Loadout v${version} is ready. Installing once the current game install finishes…`);
+    while (busy()) await new Promise((r) => setTimeout(r, 5000));
+  }
+  updateBanner(`Downloading Loadout v${version}…`, 0);
+  const un = await listen<{ phase: string; done: number; total: number }>("update-progress", (e) => {
+    const p = e.payload;
+    if (p.phase === "installing") updateBanner(`Installing Loadout v${version}. Loadout will restart…`);
+    else updateBanner(`Downloading Loadout v${version}… ${fmtBytes(p.done)}${p.total ? " / " + fmtBytes(p.total) : ""}`, p.total ? (p.done * 100) / p.total : undefined);
+  });
+  try {
+    await api.installUpdate();
+    updateBanner(`Restarting into Loadout v${version}…`);
+  } catch (e) {
+    document.getElementById("update-banner")?.remove();
+    toast(`Update failed: ${errText(e)}`, "err", 10000);
+    updating = false;
+  } finally {
+    un();
+  }
+}
+
+async function autoUpdate() {
+  const s = store.settings!;
+  if (!s.updates.check_on_start || !s.updates.repo || updating) return;
+  try {
+    const u = await api.checkUpdates();
+    if (!u.newer || !u.latest) return;
+    if (s.updates.auto_install && u.can_install) runUpdate(u.latest);
+    else toast(`Loadout v${u.latest} is available. Settings > Cache & Updates to install it.`, "info", 10000);
+  } catch {
+    /* offline: try again next time */
   }
 }
 

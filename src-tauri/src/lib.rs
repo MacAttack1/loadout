@@ -13,6 +13,7 @@ mod secrets;
 mod sitemap;
 mod sources;
 mod steam;
+mod updater;
 #[cfg(test)]
 mod e2e_test;
 
@@ -489,33 +490,90 @@ struct UpdateInfo {
     latest: Option<String>,
     url: Option<String>,
     newer: bool,
+    /// How this copy was installed (nsis, msi, appimage, flatpak, deb, rpm, manual).
+    install_kind: updater::InstallKind,
+    install_label: String,
+    /// The release has a file for this install type and this copy can replace itself.
+    can_install: bool,
+    notes: Option<String>,
 }
 
 #[tauri::command]
 async fn check_updates() -> CmdResult<UpdateInfo> {
     let s = state().settings.get();
     let current = env!("CARGO_PKG_VERSION").to_string();
+    let kind = updater::install_kind();
     if s.updates.repo.trim().is_empty() {
-        return Ok(UpdateInfo { current, latest: None, url: None, newer: false });
+        return Ok(UpdateInfo { current, latest: None, url: None, newer: false, install_kind: kind, install_label: kind.label().into(), can_install: false, notes: None });
     }
     let http = net::build_client(&s).map_err(ea)?;
-    let v: serde_json::Value = http
-        .get(format!("https://api.github.com/repos/{}/releases/latest", s.updates.repo.trim()))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(e)?
-        .json()
-        .await
-        .map_err(e)?;
-    let latest = v.get("tag_name").and_then(|t| t.as_str()).map(|t| t.trim_start_matches('v').to_string());
-    let newer = latest.as_deref().map(|l| version_gt(l, &current)).unwrap_or(false);
-    Ok(UpdateInfo { current, url: v.get("html_url").and_then(|u| u.as_str()).map(String::from), latest, newer })
+    let rel = updater::latest(&http, &s.updates.repo, kind).await.map_err(ea)?;
+    let newer = updater::version_gt(&rel.version, &current);
+    Ok(UpdateInfo {
+        current,
+        newer,
+        can_install: newer && kind != updater::InstallKind::Manual && rel.asset_url.is_some(),
+        install_kind: kind,
+        install_label: kind.label().into(),
+        url: Some(rel.url.clone()),
+        notes: rel.notes.clone(),
+        latest: Some(rel.version),
+    })
 }
 
-fn version_gt(a: &str, b: &str) -> bool {
-    let p = |v: &str| v.split(['.', '-']).map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    p(a) > p(b)
+fn resume_marker() -> PathBuf {
+    state().data_dir.join("resume-after-update.json")
+}
+
+/// Download, verify and install the newest release, then restart Loadout.
+/// Downloads that were running are resumed automatically after the restart.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> CmdResult<()> {
+    let s = state().settings.get();
+    let kind = updater::install_kind();
+    if kind == updater::InstallKind::Manual {
+        return Err("This copy of Loadout can't update itself (development build or unknown install). Download the new version from the release page.".into());
+    }
+    let http = net::build_client(&s).map_err(ea)?;
+    let rel = updater::latest(&http, &s.updates.repo, kind).await.map_err(ea)?;
+    if !updater::version_gt(&rel.version, env!("CARGO_PKG_VERSION")) {
+        return Err("You're already on the newest version.".into());
+    }
+    let app2 = app.clone();
+    let version = rel.version.clone();
+    let file = updater::download(&http, &rel, move |done, total| {
+        let _ = app2.emit("update-progress", serde_json::json!({"version": version, "done": done, "total": total, "phase": "downloading"}));
+    })
+    .await
+    .map_err(ea)?;
+    let _ = app.emit("update-progress", serde_json::json!({"version": rel.version, "done": 0, "total": 0, "phase": "installing"}));
+
+    // Remember running downloads so they pick up again after the restart.
+    let active: Vec<String> = state()
+        .jobs
+        .all()
+        .into_iter()
+        .filter(|j| matches!(j.state, jobs::JobState::Queued | jobs::JobState::Resolving | jobs::JobState::Downloading | jobs::JobState::Verifying))
+        .map(|j| j.id)
+        .collect();
+    let _ = std::fs::write(resume_marker(), serde_json::to_vec(&active).unwrap_or_default());
+
+    let install = tokio::task::spawn_blocking(move || updater::install_and_restart(kind, &file)).await.map_err(e)?;
+    if let Err(err) = install {
+        let _ = std::fs::remove_file(resume_marker());
+        return Err(format!("{err:#}"));
+    }
+    for id in &active {
+        state().jobs.pause(id);
+    }
+    state().jobs.aria2.shutdown();
+    tracing::info!("updating to v{} via {}; exiting", rel.version, kind.label());
+    let app3 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        app3.exit(0);
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -599,6 +657,15 @@ pub fn run() {
                 log_dir,
             }));
 
+            // Downloads that were running when an update restarted the app carry on.
+            if let Ok(b) = std::fs::read(resume_marker()) {
+                let _ = std::fs::remove_file(resume_marker());
+                let ids: Vec<String> = serde_json::from_slice(&b).unwrap_or_default();
+                for id in ids {
+                    state().jobs.resume(ctx(), &id, None);
+                }
+            }
+
             // Tray
             let show = MenuItem::with_id(app, "show", "Show Loadout", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -666,6 +733,7 @@ pub fn run() {
             steam_info,
             engine_info,
             check_updates,
+            install_update,
             open_path,
         ])
         .run(tauri::generate_context!())

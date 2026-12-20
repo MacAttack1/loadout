@@ -2,7 +2,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, Provider, ProviderInfo, Settings, Source, fmtBytes, platformName } from "./api";
 import { h, clear, toast, errText } from "./ui";
-import { store, applyDisplay, refreshCatalog } from "./main";
+import { store, applyDisplay, refreshCatalog, runUpdate } from "./main";
 
 let saveTimer: number | undefined;
 function scheduleSave() {
@@ -521,6 +521,7 @@ export function renderSettings(main: HTMLElement) {
   let logDir = "";
   api.cacheInfo().then((c) => { used.textContent = `${fmtBytes(c.used)} used`; logDir = c.log_dir; });
   const upd = h("span", { class: "muted small" });
+  const updAction = h("span");
   body.append(
     section(
       "cache",
@@ -529,21 +530,26 @@ export function renderSettings(main: HTMLElement) {
       row("Image cache", h("div", { class: "btn-row" }, h("button", { class: "btn small", onclick: async () => { await api.clearCache(); used.textContent = "0 B used"; toast("Cache cleared", "ok"); } }, "Clear cache"), used)),
       row("Logs", h("button", { class: "btn small", onclick: () => api.openPath(logDir) }, "Go to logs")),
       text(s.updates, "repo", "Update repository", "GitHub owner/repo whose releases are checked", "you/loadout"),
-      check(s.updates, "check_on_start", "Check for updates on start"),
+      check(s.updates, "check_on_start", "Check for updates automatically", "On start and every 6 hours"),
+      check(s.updates, "auto_install", "Install updates automatically", "Downloads, installs and restarts Loadout. Waits for game installs to finish; running downloads continue after the restart."),
       row(
         "Updates",
         h("div", { class: "btn-row" }, h("button", {
           class: "btn small",
           onclick: async () => {
             upd.textContent = "Checking…";
+            clear(updAction);
             try {
               const u = await api.checkUpdates();
               if (!s.updates.repo) upd.textContent = "Set an update repository first";
-              else if (u.newer && u.url) { upd.textContent = `v${u.latest} available`; openUrl(u.url); }
-              else upd.textContent = `You're on the latest version (v${u.current})`;
+              else if (u.newer && u.latest) {
+                upd.textContent = `v${u.latest} available (you have v${u.current}, installed as ${u.install_label})`;
+                if (u.can_install) updAction.append(h("button", { class: "btn small primary", onclick: () => runUpdate(u.latest!) }, `Update to v${u.latest} & restart`));
+                else if (u.url) updAction.append(h("button", { class: "btn small", onclick: () => openUrl(u.url!) }, "Open release page"));
+              } else upd.textContent = `You're on the latest version (v${u.current}, ${u.install_label})`;
             } catch (e) { upd.textContent = errText(e); }
           },
-        }, "Check for updates"), upd),
+        }, "Check for updates"), updAction, upd),
       ),
     ),
   );

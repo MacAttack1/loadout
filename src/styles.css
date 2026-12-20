@@ -182,3 +182,7 @@ pre { white-space: pre-wrap; text-align: left; }
 .route-select { max-width: 320px; }
 .retry-via { display: inline-flex; align-items: center; gap: 6px; }
 .retry-via select { width: 190px; padding-top: 4px; padding-bottom: 4px; font-size: 12.5px; }
+
+#update-banner { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); z-index: 300; width: min(560px, 90vw);
+  background: var(--panel); border: 1px solid var(--accent); border-radius: 12px; padding: 12px 16px; box-shadow: 0 10px 40px rgba(0,0,0,.45); }
+#update-banner .bar { margin: 10px 0 0; }

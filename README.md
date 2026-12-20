@@ -59,6 +59,20 @@ Then in Loadout: **Settings → Sources → Add source**, URL `https://your.site
 
 URLs may be relative to the catalog. `install.kind`: `auto` (default), `archive`, `installer` (+ `setup`, `setup_args`), `portable`, `rom`. Optional fields: `version`, `description`, `tags`, `nsfw`, `background`, `torrent`.
 
+## Updates
+
+Loadout checks `MacAttack1/loadout` releases on start and every 6 hours. With **Install updates automatically** on (the default), it downloads the file that matches how you installed it, checks it against the SHA-256 GitHub publishes for the release file, installs it and restarts:
+
+| Installed as | How it updates |
+|---|---|
+| Windows setup `.exe` | runs the new setup silently (`/S`), then reopens Loadout |
+| Windows `.msi` | `msiexec /passive` (one UAC prompt) |
+| AppImage | replaces the `.AppImage` file in place |
+| Flatpak | `flatpak install --user --bundle` on the host |
+| `.deb` / `.rpm` | `pkexec dpkg -i` / `rpm -U` (password prompt) |
+
+It waits for a game install in progress to finish; downloads that were running continue after the restart. Turn auto-install off to get a notice and an **Update & restart** button in Settings › Cache & Updates instead.
+
 ## Building
 
 Every push to `main` runs the included workflow, which publishes a release named after the version in `src-tauri/tauri.conf.json` and (`.github/workflows/build.yml`) builds:

@@ -1,6 +1,6 @@
 [package]
 name = "loadout"
-version = "0.4.1"
+version = "0.5.0"
 description = "Loadout - self-hosted game & ROM launcher with debrid, torrent engines and Steam import"
 edition = "2021"
 license = "GPL-3.0"
