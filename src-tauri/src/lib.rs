@@ -527,6 +527,33 @@ fn open_path(path: String) -> CmdResult<()> {
 
 // ------------------------------------------------------------------ app
 
+/// Where startup crashes are written, so a window that closes instantly still leaves a reason behind.
+pub fn crash_log_path() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|b| b.data_dir().join("com.loadout.launcher"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("crash.log")
+}
+
+pub fn install_crash_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let p = crash_log_path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let msg = format!(
+            "[{}] Loadout {} crashed on {}: {info}\n",
+            chrono::Utc::now().to_rfc3339(),
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS
+        );
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+        eprintln!("{msg}Details saved to {}", p.display());
+        default(info);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -642,5 +669,5 @@ pub fn run() {
             open_path,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Loadout");
+        .unwrap_or_else(|err| panic!("could not start the window: {err}"));
 }
